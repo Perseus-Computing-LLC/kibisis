@@ -7,7 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Shared vault over HTTP.** `python -m kibisis mcp-http-serve` serves the MCP tools over Streamable HTTP
+  (`POST /mcp`, JSON responses, batches, 202 for notifications) for one vault and one scope that several
+  members' agents share. Members authenticate with bearer tokens; the server keeps only their SHA-256 digests
+  (`--members` JSON). Each member's calls run as author `mcp-agent:<name>`, so the journal and recall name who
+  wrote each entry. Requests with an unlisted `Origin` get 403; the server refuses a vault that is not encrypted
+  at rest unless `--plaintext`. `python -m kibisis mcp-http-token NAME` issues a token. Container recipe in
+  `deploy/team/`.
+- `KibisisMCPServer(author=...)` sets the author recorded for that server's writes, refusals and recalls
+  (default `mcp-agent`, unchanged for the stdio server).
+
 ### Fixed
+- **Search with control characters in the query.** A query word holding U+0000 (or another C0 control
+  character that `str.split` keeps inside a word) reached FTS5 as a quoted phrase the query parser stops reading
+  at the NUL, so `search` raised `OperationalError: unterminated string` and the AML adapter answered Search with
+  500. Control characters now separate query words, as the FTS5 tokenizer already treats them in stored text.
+  Found by a CL-bench question that carries a binary dump.
 - **Fence first.** When a call's fence applies (a `fencing_token` or `resource` is passed, or the vault has
   `enforce_fencing=True`), `set_persona_slot`, `tombstone`, `lift_tombstone`, `review_entity` and `admit` now
   check it before any origin, scope or protection check: a missing, stale or expired token raises
