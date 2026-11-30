@@ -461,3 +461,155 @@ def test_cli_binds_loopback_unless_given_a_host(monkeypatch, tmp_path):
 def test_config_rejects_a_raw_key_in_place_of_its_digest(tmp_path):
     with pytest.raises(ValueError):
         AMLConfig(data_dir=str(tmp_path), key_sha256=KEY)
+
+
+def test_config_rejects_invalid_fill_tokens(tmp_path):
+    with pytest.raises(ValueError):
+        _config(tmp_path, fill_tokens=-1)
+    with pytest.raises(ValueError):
+        _config(tmp_path, fill_tokens=True)
+
+
+# ----------------------------------------------------------------------------- opt-in retrieval options
+
+
+def test_resolve_dates_annotates_relative_expressions_without_mutating_vault(tmp_path):
+    # 2023-05-11T12:00:00Z (Thu)
+    anchor_ms = 1_683_806_400_000
+    service = AMLService(_config(tmp_path, resolve_dates=True))
+    try:
+        _add(service, "r1", "u", [
+            "I adopted a beagle yesterday and visited my sister last weekend.",
+            "We moved here two years ago and plan to hike last Saturday's trail.",
+        ], start=anchor_ms)
+        data = _search(service, "u", "beagle")
+        assert len(data) == 1
+        content = data[0]["content"]
+        assert "yesterday [10 May 2023]" in content
+        assert "last weekend [6-7 May 2023]" in content
+        # Stored content stays untouched; a baseline reader sees raw text.
+        baseline = AMLService(_config(tmp_path, resolve_dates=False))
+        try:
+            raw = _search(baseline, "u", "beagle")[0]["content"]
+            assert "yesterday [10 May 2023]" not in raw
+            assert "I adopted a beagle yesterday" in raw
+        finally:
+            baseline.pool.close_all()
+    finally:
+        service.pool.close_all()
+
+
+def test_resolve_dates_is_idempotent_and_safe_without_timestamps(tmp_path):
+    from kibisis._dates import resolve_relative_dates
+    import datetime as dt
+
+    once = resolve_relative_dates("We met yesterday and again last month.", dt.date(2023, 5, 11))
+    assert once == "We met yesterday [10 May 2023] and again last month [April 2023]."
+    assert resolve_relative_dates(once, dt.date(2023, 5, 11)) == once
+    # Extreme dates do not raise.
+    assert resolve_relative_dates("100 years ago and 500 years from now", dt.date(1, 1, 1))
+    assert resolve_relative_dates("100 years from now", dt.date(9999, 12, 31))
+
+    service = AMLService(_config(tmp_path, resolve_dates=True))
+    try:
+        service.add({"request_id": "nt", "user_id": "u", "session_id": "s",
+                     "messages": [{"role": "user", "content": "visited yesterday with no timestamp"}]})
+        data = _search(service, "u", "visited")
+        assert len(data) == 1 and "visited yesterday with no timestamp" in data[0]["content"]
+    finally:
+        service.pool.close_all()
+
+
+def test_word_forms_matches_inflections_when_enabled(tmp_path):
+    off = AMLService(_config(tmp_path, word_forms=False))
+    try:
+        _add(off, "r1", "u", ["She was adopting three rescue greyhounds."])
+        assert _search(off, "u", "adopted") == []
+    finally:
+        off.pool.close_all()
+
+    on = AMLService(_config(tmp_path, word_forms=True))
+    try:
+        data = _search(on, "u", "adopted")
+        assert len(data) == 1 and "adopting" in data[0]["content"]
+    finally:
+        on.pool.close_all()
+
+
+def test_fill_tokens_expands_matched_chunks_and_backfills_unmatched_chunks(tmp_path):
+    service = AMLService(_config(tmp_path, fill_tokens=10_000))
+    try:
+        _add(service, "c0", "u", [
+            "Opening weather chatter.",
+            "Middle note about the saxophone recital.",
+            "Unrelated closing note about dinner.",
+        ])
+        _add(service, "c1", "u", ["First background chunk with no query overlap."])
+        _add(service, "c2", "u", ["Second background chunk with no query overlap."])
+
+        data = _search(service, "u", "saxophone recital", top_k=10)
+        assert len(data) == 3
+        # Matched chunk comes first and is expanded without GAP markers.
+        assert "saxophone recital" in data[0]["content"]
+        assert "Unrelated closing note about dinner." in data[0]["content"]
+        assert aml_adapter.GAP not in data[0]["content"]
+        # Backfilled chunks follow with positive non-increasing scores and unique ids.
+        assert "First background chunk" in data[1]["content"]
+        assert "Second background chunk" in data[2]["content"]
+        scores = [d["score"] for d in data]
+        assert all(s > 0 for s in scores)
+        assert scores == sorted(scores, reverse=True)
+        assert len({d["id"] for d in data}) == 3
+    finally:
+        service.pool.close_all()
+
+
+def test_fill_tokens_respects_budget_and_never_displaces_pass1_hits(tmp_path):
+    # Tiny budget: Pass 1 returns both matched chunks; Pass 2 must not overflow budget or drop Pass 1 hits.
+    service = AMLService(_config(tmp_path, fill_tokens=30))
+    try:
+        _add(service, "c0", "u", [
+            "x " * 200,
+            "unique keyword alpha",
+            "y " * 200,
+        ])
+        _add(service, "c1", "u", ["unique keyword beta"])
+        data = _search(service, "u", "unique keyword", top_k=10)
+        assert len(data) == 2
+        joined = "\n".join(d["content"] for d in data)
+        assert "unique keyword alpha" in joined and "unique keyword beta" in joined
+        # c0 was not expanded to include the huge trailing line because delta exceeded fill_tokens.
+        assert "y y y y" not in joined
+    finally:
+        service.pool.close_all()
+
+
+def test_fill_tokens_backfills_even_when_bm25_has_zero_hits(tmp_path):
+    service = AMLService(_config(tmp_path, fill_tokens=5_000))
+    try:
+        _add(service, "c0", "u", ["She prefers peppermint tea in winter."])
+        _add(service, "c1", "u", ["He runs ten miles every Sunday."])
+        data = _search(service, "u", "completely unrelated xylophone query", top_k=1)
+        assert len(data) == 1
+        assert data[0]["score"] > 0
+        all_data = _search(service, "u", "completely unrelated xylophone query", top_k=10)
+        assert len(all_data) == 2
+        assert all(d["score"] > 0 for d in all_data)
+    finally:
+        service.pool.close_all()
+
+
+def test_cli_wires_opt_in_retrieval_flags(monkeypatch, tmp_path):
+    from kibisis import __main__ as cli
+
+    seen = []
+    monkeypatch.setattr(aml_adapter, "run_server", lambda config, host, port: seen.append(config))
+    monkeypatch.setenv("KIBISIS_AML_KEY_SHA256", key_digest(KEY))
+    monkeypatch.setenv("ARGUS_LEDGER_PATH", "")
+    rc = cli.main([
+        "aml-serve", "--plaintext", "--data-dir", str(tmp_path),
+        "--word-forms", "--resolve-dates", "--fill-tokens", "115000",
+    ])
+    assert rc == 0 and len(seen) == 1
+    cfg = seen[0]
+    assert cfg.word_forms is True and cfg.resolve_dates is True and cfg.fill_tokens == 115000
