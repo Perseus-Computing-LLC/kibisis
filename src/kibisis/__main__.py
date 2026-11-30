@@ -229,7 +229,8 @@ def _aml_serve(args: argparse.Namespace) -> int:
                            candidates=args.candidates, context_before=args.context_before,
                            max_inflight=args.max_inflight, max_open_vaults=args.max_open_vaults,
                            retention_days=args.retention_days, socket_timeout=args.socket_timeout,
-                           max_connections=args.max_connections)
+                           max_connections=args.max_connections, word_forms=args.word_forms,
+                           resolve_dates=args.resolve_dates, fill_tokens=args.fill_tokens)
     except ValueError as exc:
         print(f"aml-serve: {exc}", file=sys.stderr)
         return 2
@@ -359,6 +360,13 @@ def main(argv: list[str] | None = None) -> int:
                    help="seconds an idle or stalled connection is kept before it is closed (default: 30)")
     s.add_argument("--retention-days", type=float, default=28.0,
                    help="delete vaults not used (no Add or Search) for this many days; 0 keeps them (default: 28)")
+    s.add_argument("--word-forms", action="store_true",
+                   help="expand search terms to Porter-stem word forms (default: off)")
+    s.add_argument("--resolve-dates", action="store_true",
+                   help="annotate relative date expressions against each message's UTC date at search time (default: off)")
+    s.add_argument("--fill-tokens", type=int, default=0,
+                   help="target token budget to fill by expanding matched chunks and backfilling remaining chunks; "
+                        "0 disables window fill (default: 0)")
     s.set_defaults(func=_aml_serve)
 
     h = sub.add_parser("mcp-http-serve", help="serve the MCP tools over Streamable HTTP for a vault members share",

@@ -56,6 +56,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple, cast
 
+from ._dates import resolve_relative_dates
 from .protocols import EncryptionRequiredError
 from .vault import SQLiteMemoryVault, _plaintext_allowed_by_env, _sqlcipher_available
 
@@ -103,6 +104,10 @@ class AMLConfig:
     socket_timeout: float = 30.0
     #: Connections (handler threads) accepted at once; beyond this a connection gets 503 and is closed.
     max_connections: int = 256
+    #: Opt-in retrieval enhancements (all off by default to preserve baseline aml-1 behaviour).
+    word_forms: bool = False
+    resolve_dates: bool = False
+    fill_tokens: int = 0
 
     def __post_init__(self) -> None:
         digest = (self.key_sha256 or "").strip().lower()
@@ -115,6 +120,8 @@ class AMLConfig:
             raise ValueError("socket_timeout must be > 0 seconds and max_connections >= 1")
         if self.max_body_bytes < 1 or self.retry_after_s < 0:
             raise ValueError("max_body_bytes must be >= 1 and retry_after_s >= 0")
+        if isinstance(self.fill_tokens, bool) or self.fill_tokens < 0:
+            raise ValueError("fill_tokens must be >= 0")
 
 
 # --------------------------------------------------------------------------- value helpers
@@ -558,12 +565,14 @@ class AMLService:
             user_id, text, top_k = self._read_search(body)
 
         groups: OrderedDict[str, Dict[str, Any]] = OrderedDict()
+        resolve_dates = self.config.resolve_dates
+        fill_tokens = self.config.fill_tokens
         with self.pool.use(user_id, create=False) as vault:
             if vault is None:
                 return {"data": []}
             self.pool.touch(user_id)  # a Search counts as activity for retention
             hits = vault.search(text, category=MESSAGE_CATEGORY, scope=SCOPE, limit=max(self.config.candidates, top_k),
-                                match="any", include_unverified=True)
+                                match="any", include_unverified=True, word_forms=self.config.word_forms)
             for hit in hits:  # Kibisis returns best first; rank_score is BM25, lower is better
                 meta = hit.entity.metadata or {}
                 rid, n = meta.get("r"), meta.get("i")
@@ -584,6 +593,55 @@ class AMLService:
                             entity = vault.get(MESSAGE_CATEGORY, f"{rid}:{m:05d}", scope=SCOPE)
                             if entity is not None:
                                 lines[m] = entity
+                group["rendered"] = _render(lines, resolve_dates=resolve_dates)
+
+            if fill_tokens > 0:
+                used = sum(_est_tokens(g["rendered"]) for g in groups.values())
+                if used < fill_tokens:
+                    # One scan per Search loads all chunks into RAM instead of O(messages) point queries.
+                    by_rid: Dict[str, Dict[int, Any]] = {}
+                    for entity in vault.list_entities(category=MESSAGE_CATEGORY, scope=SCOPE, include_unverified=True):
+                        meta = entity.metadata or {}
+                        rid, n = meta.get("r"), meta.get("i")
+                        if isinstance(rid, str) and not isinstance(n, bool) and isinstance(n, int) and n >= 0:
+                            by_rid.setdefault(rid, {})[n] = entity
+                    # Pass 2: expand matched chunks in BM25 rank order without pushing Pass-1 hits past fill_tokens.
+                    for rid, group in groups.items():
+                        if used >= fill_tokens:
+                            break
+                        expanded = by_rid.get(rid)
+                        if expanded and len(expanded) > len(group["lines"]):
+                            rendered = _render(expanded, resolve_dates=resolve_dates)
+                            delta = _est_tokens(rendered) - _est_tokens(group["rendered"])
+                            if used + delta <= fill_tokens:
+                                group["lines"] = expanded
+                                group["rendered"] = rendered
+                                used += delta
+                    # Pass 3: backfill unmatched chunks in ingestion order up to top_k and fill_tokens.
+                    if used < fill_tokens and len(groups) < top_k:
+                        markers = vault.list_entities(category=REQUEST_CATEGORY, scope=SCOPE, include_unverified=True)
+                        unmatched = [m for m in markers if m.key not in groups]
+                        unmatched.sort(key=lambda m: (m.created_at, m.key))
+                        if groups:
+                            min_hit = min(g["score"] for g in groups.values())
+                            backfill_base = max(1e-6, min(min_hit * 0.5, 1e-3))
+                        else:
+                            backfill_base = 1e-3
+                        for idx, marker in enumerate(unmatched):
+                            if len(groups) >= top_k or used >= fill_tokens:
+                                break
+                            rid = marker.key
+                            lines = by_rid.get(rid)
+                            if not lines:
+                                continue
+                            rendered = _render(lines, resolve_dates=resolve_dates)
+                            toks = _est_tokens(rendered)
+                            if used + toks > fill_tokens:
+                                continue
+                            anchor = lines[min(lines)]
+                            score = max(1e-6, backfill_base - 1e-6 * idx)
+                            groups[rid] = {"anchor": anchor, "score": score, "lines": lines, "rendered": rendered}
+                            used += toks
 
         data: List[Dict[str, Any]] = []
         last_score: Optional[float] = None
@@ -591,7 +649,7 @@ class AMLService:
             score = group["score"] if last_score is None else min(group["score"], last_score)
             last_score = score  # never rises down the list: higher score, earlier rank
             anchor = group["anchor"]
-            item: Dict[str, Any] = {"id": f"kib_{anchor.key}", "content": _render(group["lines"]), "score": round(score, 6)}
+            item: Dict[str, Any] = {"id": f"kib_{anchor.key}", "content": group["rendered"], "score": round(score, 6)}
             created = _iso((anchor.metadata or {}).get("t"))
             if created:
                 item["created_at"] = created
@@ -599,7 +657,21 @@ class AMLService:
         return {"data": data}
 
 
-def _render(lines: Dict[int, Any]) -> str:
+def _est_tokens(text: str) -> int:
+    """Conservative stdlib token estimate (~4 chars/token; o200k_base averages 4.46-5.10 chars/token on dialogue)."""
+    return (len(text) + 3) // 4
+
+
+def _anchor_date(ms: Any) -> Optional[_dt.date]:
+    if isinstance(ms, bool) or not isinstance(ms, (int, float)):
+        return None
+    try:
+        return _utc(int(ms)).date()
+    except (ValueError, OverflowError, OSError):
+        return None
+
+
+def _render(lines: Dict[int, Any], *, resolve_dates: bool = False) -> str:
     out: List[str] = []
     previous_n, previous_stamp = None, None
     for n in sorted(lines):
@@ -612,7 +684,8 @@ def _render(lines: Dict[int, Any]) -> str:
         if stamp and stamp != previous_stamp:
             out.append(f"[{stamp}]")
             previous_stamp = stamp
-        out.append(f"{meta.get('role') or 'user'}: {entity.content}")
+        text = resolve_relative_dates(entity.content, _anchor_date(ts)) if resolve_dates else entity.content
+        out.append(f"{meta.get('role') or 'user'}: {text}")
         previous_n = n
     return "\n".join(out)
 
