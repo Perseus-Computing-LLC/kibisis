@@ -26,17 +26,17 @@ An agent that runs for hours learns things worth keeping: decisions, preferences
 
 ## Install
 
-This README describes 0.1.0-alpha.17 (0.1.0a17 on PyPI). It is a pre-release, so name the version.
+This README describes 0.1.0-alpha.18 (0.1.0a18 on PyPI). It is a pre-release, so name the version.
 
 ```toml
 # Rust: Cargo.toml
 [dependencies]
-kibisis = "0.1.0-alpha.17"
+kibisis = "0.1.0-alpha.18"
 ```
 
 ```bash
 # Python
-pip install kibisis==0.1.0a17
+pip install kibisis==0.1.0a18
 ```
 
 ## Quickstart

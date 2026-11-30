@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.0-alpha.18] - 2026-11-30
+
 ### Added
 - **Shared vault over HTTP.** `python -m kibisis mcp-http-serve` serves the MCP tools over Streamable HTTP
   (`POST /mcp`, JSON responses, batches, 202 for notifications) for one vault and one scope that several
@@ -17,6 +19,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `deploy/team/`.
 - `KibisisMCPServer(author=...)` sets the author recorded for that server's writes, refusals and recalls
   (default `mcp-agent`, unchanged for the stdio server).
+- **Word forms in search (off by default).** `search`, `search_keys` and `recall` take `word_forms=True`: each
+  alphabetic query word is also matched by its Porter stem as a prefix, so `running` finds `run` and `runs`.
+  With the default `word_forms=False` the query is unchanged.
 
 ### Fixed
 - **Search with control characters in the query.** A query word holding U+0000 (or another C0 control
