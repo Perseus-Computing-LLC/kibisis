@@ -57,6 +57,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple, cast
 
 from ._dates import resolve_relative_dates
+from ._dense import DenseRanker, fuse_chunks
 from .protocols import EncryptionRequiredError
 from .vault import SQLiteMemoryVault, _plaintext_allowed_by_env, _sqlcipher_available
 
@@ -108,6 +109,10 @@ class AMLConfig:
     word_forms: bool = False
     resolve_dates: bool = False
     fill_tokens: int = 0
+    dense_model: Optional[str] = None
+    dense_fusion: str = "rrf"
+    dense_weight: float = 1.0
+    dense_cache_dir: Optional[str] = None
 
     def __post_init__(self) -> None:
         digest = (self.key_sha256 or "").strip().lower()
@@ -122,6 +127,15 @@ class AMLConfig:
             raise ValueError("max_body_bytes must be >= 1 and retry_after_s >= 0")
         if isinstance(self.fill_tokens, bool) or self.fill_tokens < 0:
             raise ValueError("fill_tokens must be >= 0")
+        if self.dense_model is not None:
+            model = self.dense_model.strip() if isinstance(self.dense_model, str) else ""
+            if not model:
+                raise ValueError("dense_model must be a non-empty string when set")
+            self.dense_model = model
+        if self.dense_fusion not in ("rrf", "weighted"):
+            raise ValueError("dense_fusion must be 'rrf' or 'weighted'")
+        if isinstance(self.dense_weight, bool) or not math.isfinite(self.dense_weight) or self.dense_weight <= 0:
+            raise ValueError("dense_weight must be a finite number > 0")
 
 
 # --------------------------------------------------------------------------- value helpers
@@ -479,9 +493,23 @@ class VaultPool:
 class AMLService:
     """The contract's two operations over a VaultPool; transport-free so tests can call it directly."""
 
-    def __init__(self, config: AMLConfig):
+    def __init__(self, config: AMLConfig, *, dense_embedder: Any = None):
         self.config = config
         self.pool = VaultPool(config.data_dir, config.passphrase, config.max_open_vaults)
+        self._dense: Optional[DenseRanker] = None
+        if config.dense_model is not None:
+            cache_root = Path(config.dense_cache_dir) if config.dense_cache_dir else (Path(config.data_dir) / "_dense_cache")
+            self._dense = DenseRanker(
+                config.dense_model,
+                cache_root=cache_root,
+                embedder=dense_embedder,
+                max_users=config.max_open_vaults,
+            )
+
+    def close(self) -> None:
+        self.pool.close_all()
+        if self._dense is not None:
+            self._dense.close()
 
     @staticmethod
     def _read_add(body: Dict[str, Any]) -> Tuple[str, str, str, List[Tuple[int, str, str, Optional[int]]]]:
@@ -528,6 +556,8 @@ class AMLService:
                 marker = vault.get(REQUEST_CATEGORY, rid, scope=SCOPE)
                 if marker is None:
                     vault.put_batch(items)
+                    if self._dense is not None:
+                        self._dense.invalidate(user_id)
                 else:  # a retry of a committed request is a no-op; a different payload under the same id is not
                     stored = (marker.metadata or {}).get("payload")
                     if isinstance(stored, str) and not hmac.compare_digest(stored, payload_digest):
@@ -573,24 +603,73 @@ class AMLService:
             self.pool.touch(user_id)  # a Search counts as activity for retention
             hits = vault.search(text, category=MESSAGE_CATEGORY, scope=SCOPE, limit=max(self.config.candidates, top_k),
                                 match="any", include_unverified=True, word_forms=self.config.word_forms)
-            for hit in hits:  # Kibisis returns best first; rank_score is BM25, lower is better
-                meta = hit.entity.metadata or {}
-                rid, n = meta.get("r"), meta.get("i")
-                if not isinstance(rid, str) or isinstance(n, bool) or not isinstance(n, int) or n < 0:
-                    LOG.warning("search: skipped a stored row with unusable metadata")
-                    continue
-                group = groups.get(rid)
-                if group is None:
-                    if len(groups) >= top_k:
+            by_rid: Optional[Dict[str, Dict[int, Any]]] = None
+            markers: Optional[List[Any]] = None
+            if self._dense is None:
+                for hit in hits:  # Kibisis returns best first; rank_score is BM25, lower is better
+                    meta = hit.entity.metadata or {}
+                    rid, n = meta.get("r"), meta.get("i")
+                    if not isinstance(rid, str) or isinstance(n, bool) or not isinstance(n, int) or n < 0:
+                        LOG.warning("search: skipped a stored row with unusable metadata")
                         continue
-                    group = groups[rid] = {"anchor": hit.entity, "score": -float(hit.rank_score), "lines": {}}
-                group["lines"][n] = hit.entity
+                    group = groups.get(rid)
+                    if group is None:
+                        if len(groups) >= top_k:
+                            continue
+                        group = groups[rid] = {"anchor": hit.entity, "score": -float(hit.rank_score), "lines": {}}
+                    group["lines"][n] = hit.entity
+            else:
+                bm25_scores: Dict[str, float] = {}
+                bm25_lines: Dict[str, Dict[int, Any]] = {}
+                bm25_anchors: Dict[str, Any] = {}
+                for hit in hits:
+                    meta = hit.entity.metadata or {}
+                    rid, n = meta.get("r"), meta.get("i")
+                    if not isinstance(rid, str) or isinstance(n, bool) or not isinstance(n, int) or n < 0:
+                        LOG.warning("search: skipped a stored row with unusable metadata")
+                        continue
+                    score = max(0.0, -float(hit.rank_score))
+                    if rid not in bm25_scores:
+                        bm25_scores[rid] = score
+                        bm25_anchors[rid] = hit.entity
+                        bm25_lines[rid] = {}
+                    bm25_lines[rid][n] = hit.entity
+                by_rid = {}
+                for entity in vault.list_entities(category=MESSAGE_CATEGORY, scope=SCOPE, include_unverified=True):
+                    meta = entity.metadata or {}
+                    rid, n = meta.get("r"), meta.get("i")
+                    if isinstance(rid, str) and not isinstance(n, bool) and isinstance(n, int) and n >= 0:
+                        by_rid.setdefault(rid, {})[n] = entity
+                if not by_rid:
+                    return {"data": []}
+                markers = vault.list_entities(category=REQUEST_CATEGORY, scope=SCOPE, include_unverified=True)
+                order: Dict[str, Tuple[Any, str]] = {m.key: (m.created_at, m.key) for m in markers}
+                dense_hits = self._dense.score_chunks(user_id, text, by_rid)
+                fused = fuse_chunks(
+                    bm25_scores,
+                    {r: s for r, (s, _) in dense_hits.items()},
+                    order,
+                    fusion=self.config.dense_fusion,
+                    weight=self.config.dense_weight,
+                )
+                for rid, fused_score in fused[:top_k]:
+                    chunk_lines = by_rid.get(rid)
+                    if not chunk_lines:
+                        continue
+                    lines_map: Dict[int, Any] = dict(bm25_lines.get(rid, {}))
+                    dense_entry = dense_hits.get(rid)
+                    if dense_entry is not None and dense_entry[1] in chunk_lines:
+                        lines_map.setdefault(dense_entry[1], chunk_lines[dense_entry[1]])
+                    anchor = bm25_anchors.get(rid)
+                    if anchor is None:
+                        anchor = chunk_lines[dense_entry[1]] if (dense_entry is not None and dense_entry[1] in chunk_lines) else chunk_lines[min(chunk_lines)]
+                    groups[rid] = {"anchor": anchor, "score": fused_score, "lines": lines_map}
             for rid, group in groups.items():
                 lines = group["lines"]
                 for n in sorted(lines):
                     for m in range(max(0, n - self.config.context_before), n):
                         if m not in lines:
-                            entity = vault.get(MESSAGE_CATEGORY, f"{rid}:{m:05d}", scope=SCOPE)
+                            entity = by_rid[rid].get(m) if (by_rid is not None and rid in by_rid) else vault.get(MESSAGE_CATEGORY, f"{rid}:{m:05d}", scope=SCOPE)
                             if entity is not None:
                                 lines[m] = entity
                 group["rendered"] = _render(lines, resolve_dates=resolve_dates)
@@ -599,13 +678,14 @@ class AMLService:
                 used = sum(_est_tokens(g["rendered"]) for g in groups.values())
                 if used < fill_tokens:
                     # One scan per Search loads all chunks into RAM instead of O(messages) point queries.
-                    by_rid: Dict[str, Dict[int, Any]] = {}
-                    for entity in vault.list_entities(category=MESSAGE_CATEGORY, scope=SCOPE, include_unverified=True):
-                        meta = entity.metadata or {}
-                        rid, n = meta.get("r"), meta.get("i")
-                        if isinstance(rid, str) and not isinstance(n, bool) and isinstance(n, int) and n >= 0:
-                            by_rid.setdefault(rid, {})[n] = entity
-                    # Pass 2: expand matched chunks in BM25 rank order without pushing Pass-1 hits past fill_tokens.
+                    if by_rid is None:
+                        by_rid = {}
+                        for entity in vault.list_entities(category=MESSAGE_CATEGORY, scope=SCOPE, include_unverified=True):
+                            meta = entity.metadata or {}
+                            rid, n = meta.get("r"), meta.get("i")
+                            if isinstance(rid, str) and not isinstance(n, bool) and isinstance(n, int) and n >= 0:
+                                by_rid.setdefault(rid, {})[n] = entity
+                    # Pass 2: expand matched chunks in rank order without pushing Pass-1 hits past fill_tokens.
                     for rid, group in groups.items():
                         if used >= fill_tokens:
                             break
@@ -619,7 +699,8 @@ class AMLService:
                                 used += delta
                     # Pass 3: backfill unmatched chunks in ingestion order up to top_k and fill_tokens.
                     if used < fill_tokens and len(groups) < top_k:
-                        markers = vault.list_entities(category=REQUEST_CATEGORY, scope=SCOPE, include_unverified=True)
+                        if markers is None:
+                            markers = vault.list_entities(category=REQUEST_CATEGORY, scope=SCOPE, include_unverified=True)
                         unmatched = [m for m in markers if m.key not in groups]
                         unmatched.sort(key=lambda m: (m.created_at, m.key))
                         if groups:
@@ -1045,4 +1126,4 @@ def run_server(config: AMLConfig, host: str = "127.0.0.1", port: int = 8080,
     finally:
         stop.set()
         server.server_close()
-        server.service.pool.close_all()
+        server.service.close()

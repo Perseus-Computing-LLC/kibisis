@@ -230,13 +230,15 @@ def _aml_serve(args: argparse.Namespace) -> int:
                            max_inflight=args.max_inflight, max_open_vaults=args.max_open_vaults,
                            retention_days=args.retention_days, socket_timeout=args.socket_timeout,
                            max_connections=args.max_connections, word_forms=args.word_forms,
-                           resolve_dates=args.resolve_dates, fill_tokens=args.fill_tokens)
+                           resolve_dates=args.resolve_dates, fill_tokens=args.fill_tokens,
+                           dense_model=args.dense, dense_fusion=args.dense_fusion,
+                           dense_weight=args.dense_weight, dense_cache_dir=args.dense_cache_dir)
     except ValueError as exc:
         print(f"aml-serve: {exc}", file=sys.stderr)
         return 2
     try:
         run_server(config, host=args.host, port=args.port)
-    except EncryptionRequiredError as exc:  # a vault key without sqlcipher3 and without the plaintext opt-in
+    except (EncryptionRequiredError, ValueError) as exc:
         print(f"aml-serve: {exc}", file=sys.stderr)
         return 2
     return 0
@@ -367,6 +369,16 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--fill-tokens", type=int, default=0,
                    help="target token budget to fill by expanding matched chunks and backfilling remaining chunks; "
                         "0 disables window fill (default: 0)")
+    s.add_argument("--dense", default=None, metavar="MODEL",
+                   help="optional local fastembed model name (e.g. BAAI/bge-small-en-v1.5) for hybrid dense+BM25 "
+                        "retrieval; requires kibisis[dense] (default: off)")
+    s.add_argument("--dense-fusion", choices=("rrf", "weighted"), default="rrf",
+                   help="how BM25 and dense scores combine when --dense is set (default: rrf)")
+    s.add_argument("--dense-weight", type=float, default=1.0,
+                   help="weight on the dense leg when --dense is set (default: 1.0)")
+    s.add_argument("--dense-cache-dir", default=None, metavar="DIR",
+                   help="directory for the SQLite embedding cache when --dense is set "
+                        "(default: <data-dir>/_dense_cache)")
     s.set_defaults(func=_aml_serve)
 
     h = sub.add_parser("mcp-http-serve", help="serve the MCP tools over Streamable HTTP for a vault members share",

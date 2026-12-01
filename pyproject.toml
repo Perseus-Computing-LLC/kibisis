@@ -29,6 +29,12 @@ dependencies = [
     "sqlcipher3>=0.5",
 ]
 
+[project.optional-dependencies]
+dense = [
+    "fastembed>=0.4",
+    "numpy>=1.26",
+]
+
 [project.urls]
 Homepage = "https://telarch.ai/kibisis"
 Documentation = "https://docs.rs/kibisis"
