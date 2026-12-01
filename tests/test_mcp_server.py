@@ -366,8 +366,11 @@ class TestClientInfoAndStdioHandshake(unittest.TestCase):
             key_file = Path(tmp) / "vault.key"
             key_file.write_text(TEST_KEY, encoding="utf-8")
             key_file.chmod(0o600)
+            src_dir = str(Path(__file__).resolve().parents[1] / "src")
+            existing_pp = os.environ.get("PYTHONPATH", "")
             env = {
                 **os.environ,
+                "PYTHONPATH": f"{src_dir}{os.pathsep}{existing_pp}" if existing_pp else src_dir,
                 "KIBISIS_DB_PATH": str(Path(tmp) / "vault.sqlite"),
                 "KIBISIS_PASSPHRASE_FILE": str(key_file),
                 "KIBISIS_SCOPE": "demo",
