@@ -345,6 +345,14 @@ def _result(req_id: Any, text: str, is_error: bool = False) -> Dict[str, Any]:
     }
 
 
+def _sanitize_client_field(value: Any, *, max_len: int = 64) -> str:
+    """Keep a bounded, printable single-line identifier from untrusted MCP clientInfo."""
+    if not isinstance(value, str):
+        return ""
+    cleaned = "".join(ch for ch in value if ch.isprintable() and ch not in "\r\n\t").strip()
+    return cleaned[:max_len]
+
+
 class KibisisMCPServer:
     """JSON-RPC 2.0 MCP server over one vault and one scope.
 
@@ -364,6 +372,8 @@ class KibisisMCPServer:
         #: Recorded as the author of every write, refusal and recall this server makes. The stdio server keeps
         #: ``mcp-agent``; a shared HTTP server gives each member its own (``mcp-agent:<member>``).
         self.author = author
+        #: Client harness identity reported in MCP ``initialize`` (``{"name": ..., "version": ...}``), if any.
+        self.client_info: Optional[Dict[str, str]] = None
 
     # -- JSON-RPC -----------------------------------------------------------------------------
 
@@ -374,6 +384,15 @@ class KibisisMCPServer:
         params = request.get("params") or {}
 
         if method == "initialize":
+            if isinstance(params, dict) and isinstance(params.get("clientInfo"), dict):
+                raw_info = params["clientInfo"]
+                c_name = _sanitize_client_field(raw_info.get("name"))
+                c_ver = _sanitize_client_field(raw_info.get("version"))
+                if c_name:
+                    info: Dict[str, str] = {"name": c_name}
+                    if c_ver:
+                        info["version"] = c_ver
+                    self.client_info = info
             return {
                 "jsonrpc": "2.0",
                 "id": req_id,
@@ -402,6 +421,9 @@ class KibisisMCPServer:
         try:
             result = self._execute_tool(name, args)
         except ToolRefused as exc:
+            detail: Dict[str, Any] = {"tool": str(name)[:64], **exc.detail}
+            if self.client_info is not None:
+                detail["client"] = self.client_info["name"]
             self.vault.record_refusal(
                 path="mcp",
                 reason=exc.reason,
@@ -409,7 +431,7 @@ class KibisisMCPServer:
                 category=exc.category,
                 key=exc.key,
                 author_id=self.author,
-                detail={"tool": str(name)[:64], **exc.detail},
+                detail=detail,
             )
             return _result(req_id, f"Refused: {exc}", is_error=True)
         except TombstonedValueError as exc:
@@ -651,7 +673,7 @@ class KibisisMCPServer:
             }
         else:
             adoption = None
-        return {
+        payload: Dict[str, Any] = {
             "status": "healthy",
             "keyless_adoption": adoption,
             "scope": self.scope,
@@ -671,6 +693,9 @@ class KibisisMCPServer:
                 ) + ("" if stored is not None else " (default until a verdict pins it)"),
             },
         }
+        if self.client_info is not None:
+            payload["client"] = dict(self.client_info)
+        return payload
 
 
 def run_stdio_server() -> int:
