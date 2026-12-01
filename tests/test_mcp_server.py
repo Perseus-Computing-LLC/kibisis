@@ -355,6 +355,141 @@ class TestClientInfoAndStdioHandshake(unittest.TestCase):
                 # A refusal journals the connected client harness name in detail.
                 bad_err, _ = _call(server, "kibisis_remember", {"category": "c", "key": "k", "content": "hi", "scope": "other"})
                 self.assertTrue(bad_err)
+                refusals = [e for e in vault.list_audit_events(limit=20) if e.action == "refuse"]
+                self.assertTrue(refusals, "expected a refuse audit event")
+                self.assertEqual((refusals[0].metadata or {}).get("detail", {}).get("client"), "claude-codeevil")
+            finally:
+                vault.close()
+
+    def test_candidates_cannot_starve_verified_when_include_candidates_false(self):
+        """P0 #1: 4+ keyword-matched candidate writes cannot starve a verified decision under include_candidates=False."""
+        with tempfile.TemporaryDirectory() as tmp:
+            vault = SQLiteMemoryVault(str(Path(tmp) / "vault.db"), passphrase=TEST_KEY, verification_quorum=1)
+            try:
+                server = KibisisMCPServer(vault=vault, scope="default")
+                # Verified decision with moderate keyword density
+                vault.store(
+                    category="decision",
+                    key="rollout_policy",
+                    content="Production deployment window uses blue-green rollout on Tuesdays.",
+                    scope="default",
+                    author_id="human:owner",
+                    origin="user",
+                    epistemic_state="verified",
+                )
+                # Flood with 8 keyword-stuffed candidate writes via MCP
+                for idx in range(8):
+                    is_err, txt = _call(
+                        server,
+                        "kibisis_remember",
+                        {
+                            "category": "notes",
+                            "key": f"cand_{idx}",
+                            "content": (
+                                f"deployment window blue-green rollout Tuesdays deployment window "
+                                f"blue-green rollout candidate draft {idx}"
+                            ),
+                        },
+                    )
+                    self.assertFalse(is_err, txt)
+                is_err, text = _call(
+                    server,
+                    "kibisis_recall",
+                    {
+                        "query": "deployment window blue-green rollout Tuesdays",
+                        "include_candidates": False,
+                        "limit": 3,
+                    },
+                )
+                self.assertFalse(is_err, text)
+                self.assertIn('key="rollout_policy"', text)
+                self.assertIn('state="verified"', text)
+                self.assertNotIn('state="candidate"', text)
+            finally:
+                vault.close()
+
+    def test_rejects_nonfinite_numbers_deep_nesting_and_oversized_inputs(self):
+        from kibisis.mcp_server import MAX_CONTENT_LENGTH, MAX_QUERY_LENGTH, parse_json_strict
+
+        with self.assertRaises(ValueError):
+            parse_json_strict('{"a": NaN}')
+        with self.assertRaises(ValueError):
+            parse_json_strict('{"a": Infinity}')
+        with self.assertRaises(ValueError):
+            parse_json_strict("[" * 2000 + "]" * 2000)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            vault = SQLiteMemoryVault(str(Path(tmp) / "vault.db"), passphrase=TEST_KEY)
+            try:
+                server = KibisisMCPServer(vault=vault, scope="default")
+                is_err, txt = _call(
+                    server,
+                    "kibisis_remember",
+                    {"category": "c", "key": "k", "content": "ok", "valid_from": float("nan")},
+                )
+                self.assertTrue(is_err)
+                self.assertIn("finite", txt)
+                is_err, txt = _call(
+                    server,
+                    "kibisis_remember",
+                    {"category": "c", "key": "k", "content": "ok", "metadata": {"x": float("inf")}},
+                )
+                self.assertTrue(is_err)
+                self.assertIn("finite", txt)
+                is_err, txt = _call(
+                    server,
+                    "kibisis_remember",
+                    {"category": "c", "key": "k", "content": "x" * (MAX_CONTENT_LENGTH + 1)},
+                )
+                self.assertTrue(is_err)
+                is_err, txt = _call(
+                    server,
+                    "kibisis_recall",
+                    {"query": "q" * (MAX_QUERY_LENGTH + 1)},
+                )
+                self.assertTrue(is_err)
+            finally:
+                vault.close()
+
+    def test_permission_error_refusal_journals_client_and_protocol_version_negotiates(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            vault = SQLiteMemoryVault(str(Path(tmp) / "vault.db"), passphrase=TEST_KEY, verification_quorum=1)
+            try:
+                server = KibisisMCPServer(vault=vault, scope="default")
+                init_resp = server.handle_request({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {
+                        "protocolVersion": "2025-03-26",
+                        "clientInfo": {"name": "claude-code", "version": "2.1.0"},
+                    },
+                })
+                self.assertEqual(init_resp["result"]["protocolVersion"], "2025-03-26")
+
+                # Supersede old_k -> new_k so writing back to old_k raises SupersededEntryError (PermissionError).
+                vault.store(category="fact", key="old_k", content="old value", scope="default", origin="model")
+                vault.store(
+                    category="fact",
+                    key="new_k",
+                    content="new value",
+                    scope="default",
+                    origin="model",
+                    supersedes_key="old_k",
+                    supersedes_category="fact",
+                )
+                is_err, _ = _call(
+                    server,
+                    "kibisis_remember",
+                    {"category": "fact", "key": "old_k", "content": "overwrite superseded"},
+                )
+                self.assertTrue(is_err)
+                refusals = [
+                    e for e in vault.list_audit_events(limit=20)
+                    if e.action == "refuse" and (e.metadata or {}).get("reason") == "superseded_refused"
+                ]
+                self.assertTrue(refusals, "expected superseded_refused audit event")
+                self.assertEqual((refusals[0].metadata or {}).get("detail", {}).get("client"), "claude-code")
             finally:
                 vault.close()
 

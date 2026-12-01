@@ -7,6 +7,48 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **AML opt-in retrieval improvements (PR #43, PR #44).** Added opt-in `--word-forms`, `--resolve-dates`,
+  `--fill-tokens`, and local ONNX `--dense` hybrid retrieval (`--dense-fusion`, `--dense-weight`,
+  `--dense-cache-dir`, optional `kibisis[dense]` extra). All flags remain off by default.
+- **MCP client attribution & Claude Code onboarding (PR #45).** `KibisisMCPServer` captures sanitized MCP
+  `initialize` `clientInfo` (`name`, `version`), reports it in `kibisis_health`, and records `client` in
+  refusal audit events. Added `docs/claude-code.md` quickstart and `kibisis-mcp` / `kibisis-review` /
+  `kibisis-keygen` CLI hints.
+- **Expanded native wheel matrix.** Release workflow now builds `kibisis-native` wheels for Linux `aarch64`
+  and Windows `x86_64` in addition to Linux `x86_64` and macOS `universal2`.
+
+### Security & Reliability Fixes
+- **Candidate starvation prevented in `kibisis_recall(include_candidates=False)`.** `SQLiteMemoryVault.recall()`
+  now accepts `epistemic_states` and applies it before K-R4 z-score dominance gating and truncation so
+  keyword-matched candidate writes cannot starve verified entries.
+- **Safer plaintext-to-SQLCipher conversion.** Uses a `0o600` sibling tempfile via `tempfile.mkstemp`, runs
+  `PRAGMA wal_checkpoint(TRUNCATE)` and `PRAGMA cipher_memory_security = ON`, single-quote-escapes paths in
+  `ATTACH DATABASE`, fsyncs the converted file before `os.replace`, and unlinks stale `-wal`/`-shm` only
+  after atomic replacement followed by parent-directory fsync.
+- **Scoped snapshot export & paginated audit export.** `export_snapshot(scope=...)` now filters tombstones and
+  audit events to the requested scope and paginates `audit_journal` without a silent 1,000,000-row cap.
+  `import_snapshot()` refuses cleartext-only `hmac-sha256` tombstones under `same_key` and schedules a scrub
+  when `clear_existing=True` deletes rows.
+- **MCP HTTP & stdio hardening.** Added `max_batch_size` (default `32`), `max_inflight` (default `32`, HTTP
+  `503`), and `max_connections` caps in `mcp_http.py`; stopped draining bodies on `401`/`403`/`404`; verified
+  `len(raw) == Content-Length`; rejected `Transfer-Encoding`; isolated per-request `client_info` across
+  stateless HTTP calls; added `SIGTERM` shutdown and `vault.close()` cleanup; rejected non-finite JSON
+  (`NaN`/`Infinity`) and deep nesting (`RecursionError`); added input/line size caps and `client` attribution
+  on `PermissionError` refusals.
+- **Core vault & dense cache hardening.** Added `SQLiteMemoryVault._op_lock` (`RLock`) and
+  `AESGCMCryptoEnvelopeProvider._cache_lock`; wrapped `verify_audit_chain()` in a `BEGIN DEFERRED` read
+  transaction; disabled implicit default Argus mirroring (`DEFAULT_ARGUS_LEDGER_PATH = None`) and elevated
+  configured Argus write failures to `WARNING`; applied tenant/principal/lineage & integrity filtering before
+  truncation in `search()` and `search_keys()`; aligned `recall(scope=None)` `n_store` and `conflicts_with`
+  scoping; required `holder_id` when `enforce_fencing=True`; made `lease.renew()` atomic under lock;
+  hardened `adopt_unsigned_entries()`, keyfile reading (`O_NOFOLLOW`, `fstat`, `S_ISREG`, `~` expansion),
+  PBKDF2/nonce validation, `LIKE` escaping, `kibisis_native` `f64 -> u64` timestamp checks, and `EmbedCache`
+  (`0o600` permissions, `max_entries`, `purge_user`/`purge_idle`, serialized ONNX calls, and stronger
+  `DenseRanker` cache tokens avoiding warm-hit full-vault decryption).
+- **CI test collection.** Enabled collection of `review1_*.py`, `review2_*.py`, and `rv1110_*.py` in
+  `pyproject.toml` and added `numpy` to CI/release Python test jobs.
+
 ## [0.1.0-alpha.18] - 2026-11-30
 
 ### Added

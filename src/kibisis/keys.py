@@ -17,11 +17,28 @@ ENV_VALUE = "KIBISIS_PASSPHRASE"
 
 
 def _read_keyfile(path: str) -> str:
-    mode = os.stat(path).st_mode
-    if mode & (stat.S_IRWXG | stat.S_IRWXO):
-        raise PermissionError(f"Key file {path} is readable by group or others (mode {stat.S_IMODE(mode):o}); chmod 600 it.")
-    with open(path, "r", encoding="utf-8") as fh:
-        return fh.read().strip()
+    expanded = os.path.expanduser(str(path))
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    fd = os.open(expanded, flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"Key file {expanded} is not a regular file.")
+        if os.name == "posix":
+            if st.st_mode & (stat.S_IRWXG | stat.S_IRWXO):
+                raise PermissionError(
+                    f"Key file {expanded} is readable by group or others (mode {stat.S_IMODE(st.st_mode):o}); chmod 600 it."
+                )
+            if hasattr(os, "getuid") and st.st_uid != os.getuid():
+                raise PermissionError(
+                    f"Key file {expanded} is owned by uid {st.st_uid}, expected uid {os.getuid()}."
+                )
+        with os.fdopen(fd, "r", encoding="utf-8") as fh:
+            fd = -1
+            return fh.read().strip()
+    finally:
+        if fd >= 0:
+            os.close(fd)
 
 
 def resolve_passphrase(explicit: Optional[str] = None, env: Optional[Mapping[str, str]] = None) -> Optional[str]:
@@ -29,7 +46,9 @@ def resolve_passphrase(explicit: Optional[str] = None, env: Optional[Mapping[str
 
     A key file that is named but empty is an error (``ValueError``), not "no passphrase": a key file
     that lost its contents must never open a vault as if no key had been configured."""
-    if explicit:
+    if explicit is not None:
+        if not explicit:
+            raise ValueError("Passphrase cannot be empty.")
         return explicit
     env = os.environ if env is None else env
     path = env.get(ENV_FILE)
@@ -114,7 +133,9 @@ def generate_keyfile(path: str) -> None:
                 os.link(temp, path)  # atomic, and never replaces an existing file
             except FileExistsError:
                 raise
-            except OSError:
+            except OSError as exc:
+                if exc.errno not in (errno.EPERM, errno.EOPNOTSUPP, errno.ENOSYS, errno.EXDEV, errno.EMLINK):
+                    raise
                 # A filesystem without hard links: an atomic rename instead, after a last check for a file
                 # at ``path`` (only a concurrent creator in the instant between the two could be replaced).
                 if os.path.lexists(path):
@@ -132,12 +153,15 @@ def generate_keyfile(path: str) -> None:
 
 
 def main(argv: Optional[list] = None) -> int:
-    """``python -m kibisis.keys PATH`` creates a new key file (mode 0600) and never prints the key."""
+    """``kibisis-keygen PATH`` (or ``python -m kibisis.keys PATH``) creates a new key file (mode 0600)."""
     import sys
 
     args = sys.argv[1:] if argv is None else argv
-    if len(args) != 1 or args[0] in ("-h", "--help"):
-        print("usage: python -m kibisis.keys PATH   (creates a new key file; refuses to overwrite)", file=sys.stderr)
+    if len(args) == 1 and args[0] in ("-h", "--help"):
+        print("usage: kibisis-keygen PATH   (creates a new key file; refuses to overwrite)")
+        return 0
+    if len(args) != 1:
+        print("usage: kibisis-keygen PATH   (creates a new key file; refuses to overwrite)", file=sys.stderr)
         return 2
     path = os.path.abspath(os.path.expanduser(args[0]))
     os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)

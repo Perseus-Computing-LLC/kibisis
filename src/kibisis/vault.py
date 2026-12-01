@@ -9,7 +9,7 @@ import inspect
 import json
 import logging
 import os
-import hmac
+import tempfile
 import urllib.parse
 try:
     import sqlcipher3
@@ -399,6 +399,8 @@ class SQLiteMemoryVault(
         self.strict = bool(strict)
         #: Entries that reads refused and left out: ``{"count": n, "recent": [(category, key), ...]}`` (last 10).
         self.integrity_failures: Dict[str, Any] = {"count": 0, "recent": []}
+        #: Re-entrant lock serialising connection, transaction and audit mutations across threads.
+        self._op_lock = threading.RLock()
         #: What the last :meth:`verify_audit_chain` found wrong, or None.
         self.last_chain_error: Optional[str] = None
         self._journal_anchored = False
@@ -454,7 +456,7 @@ class SQLiteMemoryVault(
                 raise EncryptionRequiredError(
                     f"sqlcipher3 is not installed, so {self.db_path} would not be encrypted as a whole file: entry "
                     "content would be sealed, but categories, keys, scopes, metadata, the audit journal and the "
-                    "tombstone digests would be stored in plain text. Install kibisis[sqlcipher], or open with "
+                    "tombstone digests would be stored in plain text. Install sqlcipher3 (pip install sqlcipher3), or open with "
                     "allow_plaintext=True or KIBISIS_ALLOW_PLAINTEXT=1 to accept that."
                 )
             logger.warning(
@@ -478,7 +480,9 @@ class SQLiteMemoryVault(
                 # entries), so a wrong passphrase leaves it untouched. The copy is opened and upgraded
                 # first; the plain file is replaced only once that has succeeded (see below).
                 self._prechecked_keys = self._check_plain_file_passphrase(self.db_path, passphrase)
-                converted_temp = self._migrate_file_to_sqlcipher(self.db_path, passphrase)
+                converted_temp = self._migrate_file_to_sqlcipher(
+                    self.db_path, passphrase, memory_security=memory_security
+                )
                 self._converted_to_sqlcipher = True
 
         self._search_index = False  # True once a SQLCipher vault's entry index is in use
@@ -584,6 +588,16 @@ class SQLiteMemoryVault(
 
     def _connect(self, path: str, passphrase: Optional[str], memory_security: bool) -> None:
         """Open ``path`` as this vault's connection; with a passphrase, key it (SQLCipher) and check it."""
+        if path != ":memory:" and not os.path.exists(path):
+            # Pre-create the file with owner-only permissions (0o600) so SQLite/SQLCipher does not
+            # briefly expose a new vault file under a looser process umask.
+            try:
+                fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+                os.close(fd)
+            except FileExistsError:
+                pass
+            except OSError:
+                pass
         self._conn = sqlcipher3.connect(path, timeout=30.0, check_same_thread=False)
         self._conn.row_factory = sqlcipher3.Row
         self._sqlcipher_active = False
@@ -623,17 +637,21 @@ class SQLiteMemoryVault(
 
     @staticmethod
     def _adopt_converted(temp_path: str, path: str) -> None:
-        """Put the converted copy in the plain file's place (``os.replace``) and drop the plain file's
-        WAL files. The copy's connection was checkpointed and closed before this runs; the directory is
-        fsynced after the rename, so the encrypted file is the one a crash leaves at ``path``."""
-        for ext in ("-wal", "-shm"):
-            with contextlib.suppress(OSError):
-                os.unlink(path + ext)
+        """Atomically replace the plain file with the converted copy (``os.replace``) BEFORE unlinking
+        stale WAL/SHM sidecars. Fsyncing ``temp_path`` first and the parent directory after ensures a
+        crash never leaves the plain file without its WAL or an un-flushed replacement."""
+        try:
+            with open(temp_path, "r+b") as fh:
+                os.fsync(fh.fileno())
+        except OSError:
+            pass
         os.replace(temp_path, path)
         for ext in ("-wal", "-shm"):
             with contextlib.suppress(OSError):
+                os.unlink(path + ext)
+            with contextlib.suppress(OSError):
                 os.unlink(temp_path + ext)
-        _atomic.fsync_dir(os.path.dirname(path) or ".")
+        _atomic.fsync_dir(os.path.dirname(os.path.abspath(path)) or ".")
 
     @property
     def encrypted_at_rest(self) -> bool:
@@ -875,6 +893,9 @@ class SQLiteMemoryVault(
                 f"Both resource and fencing_token must be specified for fencing validation (got resource={resource}, token={fencing_token})"
             )
 
+        if self.enforce_fencing and (holder_id is None or not str(holder_id)):
+            raise LeaseConflictError("enforce_fencing is enabled on vault, so holder_id must be provided")
+
         if holder_id is not None:
             if not self.coordinator.validate_fencing_token(resource, holder_id, fencing_token):
                 raise LeaseConflictError(
@@ -956,92 +977,107 @@ class SQLiteMemoryVault(
         """
         if getattr(self, "read_only", False):  # area C: a read-only open never writes
             raise ReadOnlyVaultError(f"vault {self.db_path} was opened read-only")
-        if self._conn.in_transaction:
+        with self._op_lock:
+            if self._conn.in_transaction:
+                cursor = self._conn.cursor()
+                self.__dict__["_savepoint_seq"] = name_seq = self.__dict__.get("_savepoint_seq", 0) + 1
+                name = f"kibisis_sp_{name_seq}"
+                cursor.execute(f"SAVEPOINT {name}")
+                mark = len(self._argus_queue())
+                try:
+                    yield cursor
+                except BaseException:
+                    self._drop_argus(mark)
+                    if self._conn.in_transaction:  # SQLite may already have rolled the whole transaction back
+                        with contextlib.suppress(sqlcipher3.Error):
+                            cursor.execute(f"ROLLBACK TO {name}")
+                            cursor.execute(f"RELEASE {name}")
+                    raise
+                cursor.execute(f"RELEASE {name}")
+                return
+            queued = self._argus_queue()
+            if queued:
+                # Left by a transaction that was not run through this method, whose outcome is unknown here:
+                # never mirrored, so the ledger cannot attest a change that may have rolled back.
+                logger.warning("%s: dropping %d Argus record(s) of a transaction of unknown outcome", self.db_path, len(queued))
+                self._drop_argus()
             cursor = self._conn.cursor()
-            self.__dict__["_savepoint_seq"] = name_seq = self.__dict__.get("_savepoint_seq", 0) + 1
-            name = f"kibisis_sp_{name_seq}"
-            cursor.execute(f"SAVEPOINT {name}")
-            mark = len(self._argus_queue())
+            cursor.execute("BEGIN IMMEDIATE")
             try:
                 yield cursor
             except BaseException:
-                self._drop_argus(mark)
-                if self._conn.in_transaction:  # SQLite may already have rolled the whole transaction back
-                    with contextlib.suppress(sqlcipher3.Error):
-                        cursor.execute(f"ROLLBACK TO {name}")
-                        cursor.execute(f"RELEASE {name}")
-                raise
-            cursor.execute(f"RELEASE {name}")
-            return
-        queued = self._argus_queue()
-        if queued:
-            # Left by a transaction that was not run through this method, whose outcome is unknown here:
-            # never mirrored, so the ledger cannot attest a change that may have rolled back.
-            logger.warning("%s: dropping %d Argus record(s) of a transaction of unknown outcome", self.db_path, len(queued))
-            self._drop_argus()
-        cursor = self._conn.cursor()
-        cursor.execute("BEGIN IMMEDIATE")
-        try:
-            yield cursor
-        except BaseException:
-            self._drop_argus()
-            self._conn.rollback()
-            raise
-        try:
-            self._conn.commit()
-        except BaseException:
-            self._drop_argus()
-            # A COMMIT that fails (a busy lock, a full disk) leaves the transaction open; the caller is
-            # told the write failed, so it must not ride along with a later commit, and the connection
-            # must not be left inside it (every later write would nest and never commit).
-            if self._conn.in_transaction:
+                self._drop_argus()
                 self._conn.rollback()
-            raise
-        self._flush_argus()
+                raise
+            try:
+                self._conn.commit()
+            except BaseException:
+                self._drop_argus()
+                # A COMMIT that fails (a busy lock, a full disk) leaves the transaction open; the caller is
+                # told the write failed, so it must not ride along with a later commit, and the connection
+                # must not be left inside it (every later write would nest and never commit).
+                if self._conn.in_transaction:
+                    self._conn.rollback()
+                raise
+            self._flush_argus()
 
     def _leave_failed_transaction(self) -> None:
         """Roll back a transaction a failed step left open (a statement run outside :meth:`_write_tx`
         opens one implicitly), dropping the Argus records queued in it. Raises if the rollback fails:
         a connection must never be handed on inside a transaction nobody will commit."""
-        conn = getattr(self, "_conn", None)
-        if conn is not None and conn.in_transaction:
-            self._drop_argus()
-            conn.rollback()
+        with self._op_lock:
+            conn = getattr(self, "_conn", None)
+            if conn is not None and conn.in_transaction:
+                self._drop_argus()
+                conn.rollback()
 
     @staticmethod
-    def _migrate_file_to_sqlcipher(path: str, passphrase: str) -> str:
+    def _migrate_file_to_sqlcipher(path: str, passphrase: str, *, memory_security: bool = True) -> str:
         """Export a plain SQLite vault file to a SQLCipher copy beside it and return the copy's path.
 
-        The export goes to a sibling temp file (``<path>.tmp_enc``); that file is then opened with the
-        key and read. A failure at any step removes the copy and leaves the plain file as it was. The
-        copy does not replace the plain file here: the caller opens it, authenticates the passphrase
-        against its records and upgrades it, and only then adopts it (:meth:`_adopt_converted`), so a
-        passphrase that fails any check later leaves the plain file untouched. The passphrase was
-        checked against the file's key check (or one of its sealed entries) before this runs
-        (:meth:`_check_plain_file_passphrase`).
+        The export goes to a fresh 0o600 sibling temp file (``tempfile.mkstemp``); that file is
+        then opened with the key, verified, and fsynced. A failure at any step removes the copy and
+        leaves the plain file as it was. The copy does not replace the plain file here: the caller
+        opens it, authenticates the passphrase against its records and upgrades it, and only then
+        adopts it (:meth:`_adopt_converted`), so a passphrase that fails any check later leaves the
+        plain file untouched.
         """
-        temp_enc = path + ".tmp_enc"
-        for suffix in ("", "-wal", "-shm"):
+        abs_path = os.path.abspath(path)
+        parent = os.path.dirname(abs_path) or "."
+        name = os.path.basename(abs_path)
+        fd, temp_enc = tempfile.mkstemp(dir=parent, prefix=f".{name}.enc-", suffix=".tmp")
+        os.close(fd)
+        if os.name == "posix":
             with contextlib.suppress(OSError):
-                os.unlink(temp_enc + suffix)
+                os.chmod(temp_enc, 0o600)
         escaped_pass = passphrase.replace("'", "''")
+        escaped_temp = temp_enc.replace("'", "''")
         try:
-            conn_raw = sqlcipher3.connect(path)
+            conn_raw = sqlcipher3.connect(path, timeout=30.0)
             try:
-                conn_raw.execute(f"ATTACH DATABASE '{temp_enc}' AS encrypted KEY '{escaped_pass}';")
+                if memory_security:
+                    conn_raw.execute("PRAGMA cipher_memory_security = ON;")
+                # Flush any committed WAL frames into the main DB before exporting so nothing is lost.
+                conn_raw.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+                conn_raw.execute(f"ATTACH DATABASE '{escaped_temp}' AS encrypted KEY '{escaped_pass}';")
                 conn_raw.execute("SELECT sqlcipher_export('encrypted');")
                 conn_raw.execute("DETACH DATABASE encrypted;")
             finally:
                 conn_raw.close()
-            check = sqlcipher3.connect(temp_enc)
+            check = sqlcipher3.connect(temp_enc, timeout=30.0)
             try:
+                if memory_security:
+                    check.execute("PRAGMA cipher_memory_security = ON;")
                 check.execute(f"PRAGMA key = '{escaped_pass}';")
                 check.execute("SELECT count(*) FROM sqlite_master").fetchone()
             finally:
                 check.close()
+            with open(temp_enc, "r+b") as fh:
+                os.fsync(fh.fileno())
         except BaseException:
-            with contextlib.suppress(OSError):
-                os.unlink(temp_enc)
+            for suffix in ("", "-wal", "-shm"):
+                with contextlib.suppress(OSError):
+                    os.unlink(temp_enc + suffix)
             raise
         return temp_enc
 
@@ -2359,6 +2395,11 @@ class SQLiteMemoryVault(
         origin: Optional[str] = None,
         source_ref: Optional[str] = None,
         confidence: Optional[float] = None,
+        act_class: Optional[str] = None,
+        revive: bool = False,
+        conflicts_with: Optional[Sequence[str]] = None,
+        contrasts_with: Optional[Sequence[str]] = None,
+        attester: Optional[str] = None,
     ) -> MemoryEntity:
         """Alias for put() for ergonomic convenience."""
         return self.put(
@@ -2384,6 +2425,11 @@ class SQLiteMemoryVault(
             origin=origin,
             source_ref=source_ref,
             confidence=confidence,
+            act_class=act_class,
+            revive=revive,
+            conflicts_with=conflicts_with,
+            contrasts_with=contrasts_with,
+            attester=attester,
         )
 
     def record_refusal(
@@ -2557,7 +2603,7 @@ class SQLiteMemoryVault(
                 if unknown:
                     raise TypeError(f"put_batch item has arguments put() does not take: {unknown}")
         results: List[MemoryEntity] = []
-        with self._conn:
+        with self._op_lock:
             for item in items:
                 if isinstance(item, MemoryEntity):
                     res = self.put(**_entity_put_arguments(item), **fence)
@@ -2574,23 +2620,24 @@ class SQLiteMemoryVault(
         key: str,
         scope: str = "default",
     ) -> Optional[MemoryEntity]:
-        cursor = self._conn.cursor()
-        cursor.execute(
-            """
-            SELECT id, category, key, content, metadata_json, version, archived, created_at, updated_at,
-                   is_encrypted, encrypted_envelope_json, scope, epistemic_state, valid_from, valid_until, tenant_sig,
-                   supersedes, superseded_by, origin, source_ref, confidence
-            FROM entities
-            WHERE category = ? AND key = ? AND scope = ?
-            """,
-            (category, key, scope),
-        )
-        row = cursor.fetchone()
-        if row is None:
-            return None
+        with self._op_lock:
+            cursor = self._conn.cursor()
+            cursor.execute(
+                """
+                SELECT id, category, key, content, metadata_json, version, archived, created_at, updated_at,
+                       is_encrypted, encrypted_envelope_json, scope, epistemic_state, valid_from, valid_until, tenant_sig,
+                       supersedes, superseded_by, origin, source_ref, confidence
+                FROM entities
+                WHERE category = ? AND key = ? AND scope = ?
+                """,
+                (category, key, scope),
+            )
+            row = cursor.fetchone()
+            if row is None:
+                return None
 
-        content = self._open_entry(row)  # raises EntryIntegrityError for a tampered or unsigned entry
-        return self._entity(row, content)
+            content = self._open_entry(row)  # raises EntryIntegrityError for a tampered or unsigned entry
+            return self._entity(row, content)
 
     def archive(
         self,
@@ -2682,46 +2729,47 @@ class SQLiteMemoryVault(
         include_unverified: bool = False,
         active_only: bool = False,
     ) -> List[MemoryEntity]:
-        cursor = self._conn.cursor()
-        query_sql = (
-            "SELECT id, category, key, content, metadata_json, version, archived, "
-            "created_at, updated_at, is_encrypted, encrypted_envelope_json, "
-            "scope, epistemic_state, valid_from, valid_until, tenant_sig, "
-            "supersedes, superseded_by, origin, source_ref, confidence FROM entities WHERE 1=1"
-        )
-        params: List[Any] = []
+        with self._op_lock:
+            cursor = self._conn.cursor()
+            query_sql = (
+                "SELECT id, category, key, content, metadata_json, version, archived, "
+                "created_at, updated_at, is_encrypted, encrypted_envelope_json, "
+                "scope, epistemic_state, valid_from, valid_until, tenant_sig, "
+                "supersedes, superseded_by, origin, source_ref, confidence FROM entities WHERE 1=1"
+            )
+            params: List[Any] = []
 
-        if not include_archived:
-            query_sql += " AND archived = 0"
-        if scope != "*":
-            query_sql += " AND scope = ?"
-            params.append(scope)
-        if category:
-            query_sql += " AND category = ?"
-            params.append(category)
-        if epistemic_state:
-            query_sql += " AND epistemic_state = ?"
-            params.append(epistemic_state)
-        elif not include_unverified:
-            query_sql += " AND epistemic_state IN ('verified', 'disputed')"
-        if as_of_valid_time is not None:
-            query_sql += " AND (valid_from IS NULL OR valid_from <= ?) AND (valid_until IS NULL OR valid_until > ?)"
-            params.extend([as_of_valid_time, as_of_valid_time])
-        elif active_only:
-            now_t = time.time()
-            query_sql += " AND (valid_from IS NULL OR valid_from <= ?) AND (valid_until IS NULL OR valid_until > ?)"
-            params.extend([now_t, now_t])
+            if not include_archived:
+                query_sql += " AND archived = 0"
+            if scope != "*":
+                query_sql += " AND scope = ?"
+                params.append(scope)
+            if category:
+                query_sql += " AND category = ?"
+                params.append(category)
+            if epistemic_state:
+                query_sql += " AND epistemic_state = ?"
+                params.append(epistemic_state)
+            elif not include_unverified:
+                query_sql += " AND epistemic_state IN ('verified', 'disputed')"
+            if as_of_valid_time is not None:
+                query_sql += " AND (valid_from IS NULL OR valid_from <= ?) AND (valid_until IS NULL OR valid_until > ?)"
+                params.extend([as_of_valid_time, as_of_valid_time])
+            elif active_only:
+                now_t = time.time()
+                query_sql += " AND (valid_from IS NULL OR valid_from <= ?) AND (valid_until IS NULL OR valid_until > ?)"
+                params.extend([now_t, now_t])
 
-        query_sql += " ORDER BY category, key"
-        cursor.execute(query_sql, params)
+            query_sql += " ORDER BY category, key"
+            cursor.execute(query_sql, params)
 
-        items = []
-        for r in cursor.fetchall():
-            content = self._readable_content(r)
-            if content is None:
-                continue  # failed its integrity check: tampered, damaged, or moved from another entry
-            items.append(self._entity(r, content))
-        return items
+            items = []
+            for r in cursor.fetchall():
+                content = self._readable_content(r)
+                if content is None:
+                    continue  # failed its integrity check: tampered, damaged, or moved from another entry
+                items.append(self._entity(r, content))
+            return items
 
     def set_persona_slot(
         self,
@@ -2818,13 +2866,14 @@ class SQLiteMemoryVault(
         )
 
     def close(self) -> None:
-        if self._scan_cache is not None:
-            self._scan_cache[1].close()
-            self._scan_cache = None
-        if self._tokenizer is not None:
-            self._tokenizer.close()
-            self._tokenizer = None
-        self._conn.close()
+        with self._op_lock:
+            if self._scan_cache is not None:
+                self._scan_cache[1].close()
+                self._scan_cache = None
+            if self._tokenizer is not None:
+                self._tokenizer.close()
+                self._tokenizer = None
+            self._conn.close()
 
 
 #: The keyword arguments :meth:`SQLiteMemoryVault.put` takes; ``put_batch`` checks dict items against it.

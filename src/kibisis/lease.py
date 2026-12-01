@@ -76,13 +76,13 @@ class FileLeaseCoordinator(LeaseCoordinator):
     def renew(self, lease: Lease, ttl_seconds: float) -> bool:
         ttl = _check_ttl(ttl_seconds)
         with self._lock:
-            ok = self._inner.renew(_to_native(lease), ttl)
-        if ok:
-            current = self.get_lease(lease.resource)
-            if current is not None:
-                lease.expires_at = current.expires_at
-            lease.local_deadline = time.monotonic() + ttl
-        return bool(ok)
+            ok = bool(self._inner.renew(_to_native(lease), ttl))
+            if ok:
+                raw = self._inner.get_lease(lease.resource)
+                if raw is not None and raw.holder_id == lease.holder_id and raw.fencing_token == lease.fencing_token:
+                    lease.expires_at = float(raw.expires_at)
+                lease.local_deadline = time.monotonic() + ttl
+            return ok
 
     def release(self, lease: Lease) -> bool:
         with self._lock:

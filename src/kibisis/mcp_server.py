@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import html
 import json
+import math
 import re
 import sys
 import time
@@ -42,6 +43,7 @@ from .protocols import EncryptionRequiredError
 from .vault import OriginClassError, ReviewedEntryError, SQLiteMemoryVault, SupersededEntryError, TombstonedValueError
 
 PROTOCOL_VERSION = "2024-11-05"
+SUPPORTED_PROTOCOL_VERSIONS = ("2024-11-05", "2025-03-26", "2025-06-18")
 SERVER_NAME = "kibisis-mcp"
 MCP_AUTHOR = "mcp-agent"
 MAX_RECALL = 50
@@ -54,7 +56,49 @@ RECALL_NOTICE = (
 _TEXT = {"type": "string"}
 #: Longest key the MCP tools accept (F12: keys are digested against tombstones like content).
 MAX_KEY_LENGTH = 128
+MAX_CATEGORY_LENGTH = 128
+MAX_CONTENT_LENGTH = 256 * 1024
+MAX_QUERY_LENGTH = 4096
+MAX_METADATA_BYTES = 16 * 1024
+MAX_STDIO_LINE_BYTES = 1 << 20
+MAX_JSON_DEPTH = 64
 _NUMBER = {"type": "number"}
+
+
+def _reject_nonfinite_json(token: str) -> Any:
+    raise ValueError(f"Non-finite JSON constant {token!r} is not allowed")
+
+
+def _check_json_depth(text: str, max_depth: int = MAX_JSON_DEPTH) -> None:
+    depth = 0
+    in_string = False
+    escaped = False
+    for ch in text:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+        else:
+            if ch == '"':
+                in_string = True
+            elif ch in "{[":
+                depth += 1
+                if depth > max_depth:
+                    raise ValueError(f"JSON nesting exceeds depth limit of {max_depth}")
+            elif ch in "}]":
+                depth = max(0, depth - 1)
+
+
+def parse_json_strict(text: str) -> Any:
+    """Parse JSON rejecting NaN/Infinity and turning deep nesting into ValueError."""
+    _check_json_depth(text)
+    try:
+        return json.loads(text, parse_constant=_reject_nonfinite_json)
+    except RecursionError as exc:
+        raise ValueError("JSON nesting too deep") from exc
 
 TOOL_DEFINITIONS: List[Dict[str, Any]] = [
     {
@@ -334,7 +378,10 @@ def _number(args: Mapping[str, Any], name: str) -> Optional[float]:
         return None
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ValueError(f"'{name}' must be a number")
-    return float(value)
+    result = float(value)
+    if not math.isfinite(result):
+        raise ValueError(f"'{name}' must be a finite number")
+    return result
 
 
 def _result(req_id: Any, text: str, is_error: bool = False) -> Dict[str, Any]:
@@ -377,11 +424,18 @@ class KibisisMCPServer:
 
     # -- JSON-RPC -----------------------------------------------------------------------------
 
-    def handle_request(self, request: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    def handle_request(
+        self,
+        request: Dict[str, Any],
+        *,
+        client_info: Optional[Dict[str, str]] = None,
+        stateless: bool = False,
+    ) -> Optional[Dict[str, Any]]:
         """Process one JSON-RPC 2.0 request or notification. Returns None for notifications."""
         req_id = request.get("id")
         method = request.get("method")
         params = request.get("params") or {}
+        effective_client = client_info if stateless else (client_info if client_info is not None else self.client_info)
 
         if method == "initialize":
             if isinstance(params, dict) and isinstance(params.get("clientInfo"), dict):
@@ -392,12 +446,15 @@ class KibisisMCPServer:
                     info: Dict[str, str] = {"name": c_name}
                     if c_ver:
                         info["version"] = c_ver
-                    self.client_info = info
+                    if not stateless:
+                        self.client_info = info
+            requested_ver = params.get("protocolVersion") if isinstance(params, dict) else None
+            negotiated = requested_ver if requested_ver in SUPPORTED_PROTOCOL_VERSIONS else PROTOCOL_VERSION
             return {
                 "jsonrpc": "2.0",
                 "id": req_id,
                 "result": {
-                    "protocolVersion": PROTOCOL_VERSION,
+                    "protocolVersion": negotiated,
                     "capabilities": {"tools": {"listChanged": False}},
                     "serverInfo": {"name": SERVER_NAME, "version": _server_version()},
                 },
@@ -411,25 +468,33 @@ class KibisisMCPServer:
         if method == "tools/call":
             if not isinstance(params, dict):
                 return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32602, "message": "params must be an object"}}
-            return self._call_tool(req_id, params.get("name"), params.get("arguments") or {})
+            return self._call_tool(req_id, params.get("name"), params.get("arguments") or {}, client_info=effective_client)
 
         if req_id is not None:
             return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": f"Method '{method}' not found"}}
         return None
 
-    def _call_tool(self, req_id: Any, name: Any, args: Any) -> Dict[str, Any]:
+    def _call_tool(
+        self,
+        req_id: Any,
+        name: Any,
+        args: Any,
+        *,
+        client_info: Optional[Dict[str, str]] = None,
+    ) -> Dict[str, Any]:
+        active_client = client_info if client_info is not None else self.client_info
         try:
-            result = self._execute_tool(name, args)
+            result = self._execute_tool(name, args, client_info=client_info)
         except ToolRefused as exc:
             detail: Dict[str, Any] = {"tool": str(name)[:64], **exc.detail}
-            if self.client_info is not None:
-                detail["client"] = self.client_info["name"]
+            if active_client is not None:
+                detail["client"] = active_client["name"]
             self.vault.record_refusal(
                 path="mcp",
                 reason=exc.reason,
                 scope=self.scope,
-                category=exc.category,
-                key=exc.key,
+                category=exc.category[:128],
+                key=exc.key[:128],
                 author_id=self.author,
                 detail=detail,
             )
@@ -442,14 +507,17 @@ class KibisisMCPServer:
             # not map, ...): tell the agent not to retry, with no traceback. The vault journals an
             # origin-class refusal itself (``origin_class_refused``); the others are journaled here.
             if not isinstance(exc, OriginClassError):
+                p_detail: Dict[str, Any] = {"tool": str(name)[:64], "error": type(exc).__name__}
+                if active_client is not None:
+                    p_detail["client"] = active_client["name"]
                 self.vault.record_refusal(
                     path="mcp",
                     reason="superseded_refused" if isinstance(exc, SupersededEntryError) else "permission_refused",
                     scope=self.scope,
-                    category=str(args.get("category") or "") if isinstance(args, dict) else "",
-                    key=str(args.get("key") or "") if isinstance(args, dict) else "",
+                    category=str(args.get("category") or "")[:128] if isinstance(args, dict) else "",
+                    key=str(args.get("key") or "")[:128] if isinstance(args, dict) else "",
                     author_id=self.author,
-                    detail={"tool": str(name)[:64], "error": type(exc).__name__},
+                    detail=p_detail,
                 )
             return _result(req_id, f"Refused: {exc}", is_error=True)
         except (KeyError, ValueError, TypeError) as exc:
@@ -458,7 +526,7 @@ class KibisisMCPServer:
         except Exception:  # pragma: no cover - logged for the operator, not returned to the model
             traceback.print_exc(file=sys.stderr)
             return _result(req_id, f"Internal error in {name}; the details are in the server log.", is_error=True)
-        text = result if isinstance(result, str) else json.dumps(result, indent=2, sort_keys=True)
+        text = result if isinstance(result, str) else json.dumps(result, indent=2, sort_keys=True, allow_nan=False)
         return _result(req_id, text)
 
     # -- tools --------------------------------------------------------------------------------
@@ -486,7 +554,7 @@ class KibisisMCPServer:
                 raise ToolRefused(
                     "authority_claim",
                     f"'{arg}' cannot be set through MCP. Entries written here are stored as candidates by "
-                    f"{self.author}; a person reviews them with `python -m kibisis.review`",
+                    f"{self.author}; a person reviews them with `kibisis-review` (or `python -m kibisis.review`)",
                     category=str(args.get("category") or "")[:128],
                     key=str(args.get("key") or "")[:128],
                     detail={"argument": arg},
@@ -495,7 +563,13 @@ class KibisisMCPServer:
                 raise ToolRefused("unknown_argument", f"unknown argument {arg!r} for {name}", detail={"argument": str(arg)[:64]})
         return checked
 
-    def _execute_tool(self, name: Any, args: Any) -> Any:
+    def _execute_tool(
+        self,
+        name: Any,
+        args: Any,
+        *,
+        client_info: Optional[Dict[str, str]] = None,
+    ) -> Any:
         if name not in _ALLOWED_ARGS:
             raise ValueError(f"unknown tool {name!r}")
         args = self._check_args(name, args)
@@ -508,19 +582,36 @@ class KibisisMCPServer:
         if name == "kibisis_verify_ledger":
             valid = self.vault.verify_audit_chain()
             return {"valid": valid, "chain_integrity": "OK" if valid else "BROKEN"}
-        return self._health()
+        return self._health(client_info=client_info)
 
     def _remember(self, args: Dict[str, Any]) -> Dict[str, Any]:
         category = _required(args, "category", default="general")
+        if len(category) > MAX_CATEGORY_LENGTH:
+            raise ValueError(f"'category' must be at most {MAX_CATEGORY_LENGTH} characters")
         key = _required(args, "key")
         if len(key) > MAX_KEY_LENGTH:
             # A key is a name, and names are matched against tombstones (a value does not become
             # storable by being filed as a key); a short cap keeps that check cheap and honest.
             raise ValueError(f"'key' must be at most {MAX_KEY_LENGTH} characters")
         content = _required(args, "content")
+        if len(content) > MAX_CONTENT_LENGTH:
+            raise ValueError(f"'content' must be at most {MAX_CONTENT_LENGTH} characters")
+        supersedes_key = _text(args, "supersedes_key")
+        if supersedes_key is not None and len(supersedes_key) > MAX_KEY_LENGTH:
+            raise ValueError(f"'supersedes_key' must be at most {MAX_KEY_LENGTH} characters")
+        supersedes_category = _text(args, "supersedes_category")
+        if supersedes_category is not None and len(supersedes_category) > MAX_CATEGORY_LENGTH:
+            raise ValueError(f"'supersedes_category' must be at most {MAX_CATEGORY_LENGTH} characters")
         extra = args.get("metadata")
-        if extra is not None and not isinstance(extra, dict):
-            raise ValueError("'metadata' must be an object")
+        if extra is not None:
+            if not isinstance(extra, dict):
+                raise ValueError("'metadata' must be an object")
+            try:
+                encoded_meta = json.dumps(extra, allow_nan=False).encode("utf-8")
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"'metadata' must be valid finite JSON: {exc}") from exc
+            if len(encoded_meta) > MAX_METADATA_BYTES:
+                raise ValueError(f"'metadata' must be at most {MAX_METADATA_BYTES} bytes")
         metadata: Dict[str, Any] = {"origin": "mcp"}
         if extra:
             metadata["agent_metadata"] = extra
@@ -534,8 +625,8 @@ class KibisisMCPServer:
                 valid_until=_number(args, "valid_until"),
                 scope=self.scope,
                 author_id=self.author,
-                supersedes_key=_text(args, "supersedes_key"),
-                supersedes_category=_text(args, "supersedes_category"),
+                supersedes_key=supersedes_key,
+                supersedes_category=supersedes_category,
                 trust_ceiling=EpistemicState.CANDIDATE.value,
                 origin="model",
             )
@@ -555,7 +646,7 @@ class KibisisMCPServer:
         if state == EpistemicState.CANDIDATE.value:
             notes.append(
                 "Stored as a candidate: recall returns it labeled state=\"candidate\" until a person verifies it "
-                "with `python -m kibisis.review`."
+                "with `kibisis-review` (or `python -m kibisis.review`)."
             )
         if (entity.metadata or {}).get("proposed_supersedes"):
             notes.append(
@@ -568,7 +659,11 @@ class KibisisMCPServer:
 
     def _recall(self, args: Dict[str, Any]) -> str:
         query = _required(args, "query")
+        if len(query) > MAX_QUERY_LENGTH:
+            raise ValueError(f"'query' must be at most {MAX_QUERY_LENGTH} characters")
         category = _text(args, "category")
+        if category is not None and len(category) > MAX_CATEGORY_LENGTH:
+            raise ValueError(f"'category' must be at most {MAX_CATEGORY_LENGTH} characters")
         limit = args.get("limit", 10)
         if isinstance(limit, bool) or not isinstance(limit, int):
             raise ValueError("'limit' must be an integer")
@@ -581,15 +676,19 @@ class KibisisMCPServer:
         match = args.get("match", "any")
         if match not in ("any", "all"):
             raise ValueError("'match' must be 'any' or 'all'")
-        # The gated recall (K-R3..K-R5), as the library's model-facing path: two verified entries that
-        # conflict are both withheld and named, hits that cover too little of the query or do not stand
-        # out from the other matches are dropped, and the call is recorded (counts only, the query as a
-        # digest). With candidates left out, ask for more so filtering them does not starve the limit.
+        # Push epistemic_states into SQLiteMemoryVault.recall() BEFORE K-R4 z-score dominance gating and
+        # truncation so candidate writes cannot poison or starve verified entries when include_candidates=False.
+        allowed_states: Optional[tuple[str, ...]] = (
+            None
+            if include_candidates
+            else (EpistemicState.VERIFIED.value, EpistemicState.DISPUTED.value)
+        )
         recalled = self.vault.recall(
             query,
             category=category,
-            limit=limit if include_candidates else MAX_RECALL,
+            limit=limit,
             scope=self.scope,
+            epistemic_states=allowed_states,
             as_of_valid_time=_number(args, "as_of_valid_time"),
             match=match,
             channel="mcp",
@@ -612,7 +711,11 @@ class KibisisMCPServer:
 
     def _forget(self, args: Dict[str, Any]) -> Dict[str, Any]:
         category = _required(args, "category")
+        if len(category) > MAX_CATEGORY_LENGTH:
+            raise ValueError(f"'category' must be at most {MAX_CATEGORY_LENGTH} characters")
         key = _required(args, "key")
+        if len(key) > MAX_KEY_LENGTH:
+            raise ValueError(f"'key' must be at most {MAX_KEY_LENGTH} characters")
         reason = (_text(args, "reason") or "forgotten through MCP")[:200]
         try:
             digest = self.vault.tombstone(
@@ -621,12 +724,13 @@ class KibisisMCPServer:
         except KeyError:
             return {"status": "not_found", "category": category, "key": key, "scope": self.scope}
         except ReviewedEntryError as exc:
-            # The request is journaled with the refusal, and `python -m kibisis.review list` shows it
+            # The request is journaled with the refusal, and `kibisis-review list` shows it
             # to a person, who carries it out by rejecting the entry.
             raise ToolRefused(
                 "reviewed_entry",
-                f"{exc} The request is recorded; a person sees it in `python -m kibisis.review list` and "
-                f"deletes the entry with `python -m kibisis.review reject {category} {key}`.",
+                f"{exc} The request is recorded; a person sees it in `kibisis-review list` "
+                f"(or `python -m kibisis.review list`) and deletes the entry with "
+                f"`kibisis-review reject {category} {key}` (or `python -m kibisis.review reject {category} {key}`).",
                 category=category,
                 key=key,
                 detail={"requested_reason": reason},
@@ -644,18 +748,19 @@ class KibisisMCPServer:
             ),
         }
 
-    def _health(self) -> Dict[str, Any]:
-        cursor = self.vault._conn.cursor()
-        cursor.execute(
-            "SELECT epistemic_state, COUNT(*) AS n, COALESCE(SUM(is_encrypted = 0), 0) AS plain "
-            "FROM entities WHERE scope = ? AND archived = 0 GROUP BY epistemic_state",
-            (self.scope,),
-        )
-        by_state: Dict[str, int] = {}
-        plaintext = 0
-        for row in cursor.fetchall():
-            by_state[row["epistemic_state"]] = int(row["n"])
-            plaintext += int(row["plain"])
+    def _health(self, *, client_info: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
+        with self.vault._op_lock:
+            cursor = self.vault._conn.cursor()
+            cursor.execute(
+                "SELECT epistemic_state, COUNT(*) AS n, COALESCE(SUM(is_encrypted = 0), 0) AS plain "
+                "FROM entities WHERE scope = ? AND archived = 0 GROUP BY epistemic_state",
+                (self.scope,),
+            )
+            by_state: Dict[str, int] = {}
+            plaintext = 0
+            for row in cursor.fetchall():
+                by_state[row["epistemic_state"]] = int(row["n"])
+                plaintext += int(row["plain"])
         quorum = int(self.vault.verification_quorum)
         stored = getattr(self.vault, "verification_quorum_stored", None)
         report = getattr(self.vault, "keyless_adoption", None)
@@ -693,8 +798,9 @@ class KibisisMCPServer:
                 ) + ("" if stored is not None else " (default until a verdict pins it)"),
             },
         }
-        if self.client_info is not None:
-            payload["client"] = dict(self.client_info)
+        effective_client = client_info if client_info is not None else self.client_info
+        if effective_client is not None:
+            payload["client"] = dict(effective_client)
         return payload
 
 
@@ -708,34 +814,52 @@ def run_stdio_server() -> int:
     print(f"{SERVER_NAME}: serving scope {server.scope!r} from {server.vault.db_path}", file=sys.stderr)
     if server.vault.verification_quorum == 1:
         print(f"{SERVER_NAME}: quorum 1 — one account verifies", file=sys.stderr)
-    for line in sys.stdin:
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            request = json.loads(line)
-        except ValueError as exc:
-            response: Optional[Dict[str, Any]] = {
-                "jsonrpc": "2.0",
-                "id": None,
-                "error": {"code": -32700, "message": f"Parse error: {exc}"},
-            }
-        else:
-            if not isinstance(request, dict):
-                response = {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid request"}}
+    try:
+        while True:
+            raw_line = sys.stdin.readline(MAX_STDIO_LINE_BYTES + 1)
+            if not raw_line:
+                break
+            if len(raw_line) > MAX_STDIO_LINE_BYTES and not raw_line.endswith("\n"):
+                # Drain the remainder of the oversized line without buffering it in memory.
+                while True:
+                    chunk = sys.stdin.readline(MAX_STDIO_LINE_BYTES)
+                    if not chunk or chunk.endswith("\n"):
+                        break
+                response: Optional[Dict[str, Any]] = {
+                    "jsonrpc": "2.0",
+                    "id": None,
+                    "error": {"code": -32600, "message": f"Request exceeds {MAX_STDIO_LINE_BYTES} byte limit"},
+                }
             else:
+                line = raw_line.strip()
+                if not line:
+                    continue
                 try:
-                    response = server.handle_request(request)
-                except Exception:  # pragma: no cover
-                    traceback.print_exc(file=sys.stderr)
+                    request = parse_json_strict(line)
+                except ValueError as exc:
                     response = {
                         "jsonrpc": "2.0",
-                        "id": request.get("id"),
-                        "error": {"code": -32603, "message": "Internal error"},
+                        "id": None,
+                        "error": {"code": -32700, "message": f"Parse error: {exc}"},
                     }
-        if response is not None:
-            sys.stdout.write(json.dumps(response) + "\n")
-            sys.stdout.flush()
+                else:
+                    if not isinstance(request, dict):
+                        response = {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid request"}}
+                    else:
+                        try:
+                            response = server.handle_request(request)
+                        except Exception:  # pragma: no cover
+                            traceback.print_exc(file=sys.stderr)
+                            response = {
+                                "jsonrpc": "2.0",
+                                "id": request.get("id"),
+                                "error": {"code": -32603, "message": "Internal error"},
+                            }
+            if response is not None:
+                sys.stdout.write(json.dumps(response, allow_nan=False) + "\n")
+                sys.stdout.flush()
+    finally:
+        server.vault.close()
     return 0
 
 

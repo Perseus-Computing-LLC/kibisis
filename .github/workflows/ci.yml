@@ -92,7 +92,7 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install pydantic cryptography sqlcipher3 pytest hatchling build maturin
+          pip install pydantic cryptography sqlcipher3 numpy pytest hatchling build maturin
 
       # K-C: the lease coordinator and the format-3 journal hashes are the crate's; the Python package
       # requires the kibisis_native extension (no fallback), so it is built and installed first.

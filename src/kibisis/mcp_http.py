@@ -29,6 +29,7 @@ import json
 import logging
 import re
 import secrets
+import signal
 import socketserver
 import threading
 import time
@@ -37,7 +38,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, cast
 
-from .mcp_server import MCP_AUTHOR, KibisisMCPServer, _server_version
+from .mcp_server import MCP_AUTHOR, KibisisMCPServer, _server_version, parse_json_strict
 from .vault import SQLiteMemoryVault
 
 LOG = logging.getLogger("kibisis.mcp_http")
@@ -46,6 +47,9 @@ MCP_PATH = "/mcp"
 HEALTH_PATHS = ("/", "/health")
 _MEMBER_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 _DIGEST_RE = re.compile(r"^[0-9a-f]{64}$")
+DEFAULT_MAX_BATCH_SIZE = 32
+DEFAULT_MAX_INFLIGHT = 32
+DEFAULT_MAX_CONNECTIONS = 128
 
 
 def token_digest(token: str) -> str:
@@ -83,6 +87,21 @@ class HTTPConfig:
     allowed_origins: Tuple[str, ...] = ()
     max_body_bytes: int = 1 << 20
     socket_timeout: float = 30.0
+    max_batch_size: int = DEFAULT_MAX_BATCH_SIZE
+    max_inflight: int = DEFAULT_MAX_INFLIGHT
+    max_connections: int = DEFAULT_MAX_CONNECTIONS
+
+    def __post_init__(self) -> None:
+        if self.max_body_bytes < 1:
+            raise ValueError("max_body_bytes must be >= 1")
+        if self.max_batch_size < 1:
+            raise ValueError("max_batch_size must be >= 1")
+        if self.max_inflight < 1:
+            raise ValueError("max_inflight must be >= 1")
+        if self.max_connections < 1:
+            raise ValueError("max_connections must be >= 1")
+        if self.socket_timeout <= 0:
+            raise ValueError("socket_timeout must be > 0")
 
 
 class SharedVaultService:
@@ -92,6 +111,7 @@ class SharedVaultService:
         self.vault = vault
         self.config = config
         self.lock = threading.Lock()
+        self.inflight = threading.BoundedSemaphore(config.max_inflight)
         self.servers = {
             name: KibisisMCPServer(vault=vault, scope=config.scope, author=f"{MCP_AUTHOR}:{name}")
             for name in sorted(set(config.members.values()))
@@ -107,13 +127,19 @@ class SharedVaultService:
                 found = name
         return found
 
-    def handle(self, member: str, message: Any) -> Optional[Dict[str, Any]]:
+    def handle(
+        self,
+        member: str,
+        message: Any,
+        *,
+        client_info: Optional[Dict[str, str]] = None,
+    ) -> Optional[Dict[str, Any]]:
         if not isinstance(message, dict) or message.get("jsonrpc") != "2.0":
             return {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid request"}}
         server = self.servers[member]
         with self.lock:
             try:
-                return server.handle_request(message)
+                return server.handle_request(message, client_info=client_info, stateless=True)
             except Exception:  # pragma: no cover - the stdio server's last-resort answer, logged without content
                 LOG.exception("internal error in %s", message.get("method"))
                 return {"jsonrpc": "2.0", "id": message.get("id"), "error": {"code": -32603, "message": "Internal error"}}
@@ -135,6 +161,7 @@ class SharedVaultHTTPServer(ThreadingHTTPServer):
 
     def __init__(self, address: Tuple[str, int], service: SharedVaultService):
         self.service = service
+        self._conn_slots = threading.BoundedSemaphore(service.config.max_connections)
         super().__init__(address, SharedVaultHandler)
 
     def server_bind(self) -> None:
@@ -143,6 +170,33 @@ class SharedVaultHTTPServer(ThreadingHTTPServer):
         host, port = self.server_address[:2]
         self.server_name = str(host)
         self.server_port = int(port)
+
+    def process_request(self, request: Any, client_address: Any) -> None:
+        if not self._conn_slots.acquire(blocking=False):
+            try:
+                request.sendall(
+                    b"HTTP/1.1 503 Service Unavailable\r\n"
+                    b"Content-Type: application/json\r\n"
+                    b"Content-Length: 23\r\n"
+                    b"Retry-After: 1\r\n"
+                    b"Connection: close\r\n\r\n"
+                    b'{"error":"server busy"}'
+                )
+            except OSError:
+                pass
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self._conn_slots.release()
+            raise
+
+    def process_request_thread(self, request: Any, client_address: Any) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._conn_slots.release()
 
 
 class SharedVaultHandler(BaseHTTPRequestHandler):
@@ -167,7 +221,7 @@ class SharedVaultHandler(BaseHTTPRequestHandler):
 
     def _send(self, status: int, payload: Any = None, headers: Optional[Dict[str, str]] = None,
               member: str = "-") -> None:
-        body = b"" if payload is None else json.dumps(payload, separators=(",", ":")).encode("utf-8")
+        body = b"" if payload is None else json.dumps(payload, separators=(",", ":"), allow_nan=False).encode("utf-8")
         self.send_response(status)
         if payload is not None:
             self.send_header("Content-Type", "application/json")
@@ -205,16 +259,20 @@ class SharedVaultHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:  # noqa: N802 - stdlib naming
         self._t0 = time.monotonic()
         if self._route() != MCP_PATH:
-            self._drain()
+            self.close_connection = True
             return self._send(404, {"error": "not found"})
         if not self._origin_ok():
-            self._drain()
+            self.close_connection = True
             return self._send(403, {"error": "origin not allowed"})
         member = self.service.member_for(self._token())
         if member is None:
-            self._drain()
+            self.close_connection = True
             return self._send(401, {"error": "missing or unknown bearer token"},
                               {"WWW-Authenticate": 'Bearer realm="kibisis"'})
+        if self.headers.get("Transfer-Encoding"):
+            self.close_connection = True
+            return self._send(411, {"error": "Content-Length required; Transfer-Encoding is not supported"},
+                              member=member)
         try:
             length = int(self.headers.get("Content-Length") or "-1")
         except ValueError:
@@ -225,32 +283,40 @@ class SharedVaultHandler(BaseHTTPRequestHandler):
         if length > self.service.config.max_body_bytes:
             self.close_connection = True
             return self._send(413, {"error": "body too large"}, member=member)
-        raw = self.rfile.read(length)
-        try:
-            message = json.loads(raw.decode("utf-8"))
-        except (UnicodeDecodeError, ValueError) as exc:
-            return self._send(400, {"jsonrpc": "2.0", "id": None,
-                                    "error": {"code": -32700, "message": f"Parse error: {exc.__class__.__name__}"}},
-                              member=member)
-        if isinstance(message, list):
-            if not message:
-                return self._send(400, {"jsonrpc": "2.0", "id": None,
-                                        "error": {"code": -32600, "message": "Invalid request"}}, member=member)
-            replies: List[Dict[str, Any]] = [r for r in (self.service.handle(member, m) for m in message) if r]
-            return self._send(200, replies, member=member) if replies else self._send(202, member=member)
-        reply = self.service.handle(member, message)
-        return self._send(200, reply, member=member) if reply is not None else self._send(202, member=member)
-
-    def _drain(self) -> None:
-        """Read (and drop) a refused request's body, up to the cap, so the connection stays in step."""
-        try:
-            length = int(self.headers.get("Content-Length") or "0")
-        except ValueError:
-            length = 0
-        if 0 < length <= self.service.config.max_body_bytes:
-            self.rfile.read(length)
-        elif length:
+        if not self.service.inflight.acquire(blocking=False):
             self.close_connection = True
+            return self._send(503, {"error": "server busy"}, {"Retry-After": "1"}, member=member)
+        try:
+            raw = self.rfile.read(length)
+            if len(raw) != length:
+                self.close_connection = True
+                return self._send(400, {"jsonrpc": "2.0", "id": None,
+                                        "error": {"code": -32700, "message": "Parse error: truncated request body"}},
+                                  member=member)
+            try:
+                message = parse_json_strict(raw.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError) as exc:
+                return self._send(400, {"jsonrpc": "2.0", "id": None,
+                                        "error": {"code": -32700, "message": f"Parse error: {exc.__class__.__name__}"}},
+                                  member=member)
+            if isinstance(message, list):
+                if not message:
+                    return self._send(400, {"jsonrpc": "2.0", "id": None,
+                                            "error": {"code": -32600, "message": "Invalid request"}}, member=member)
+                if len(message) > self.service.config.max_batch_size:
+                    return self._send(
+                        400,
+                        {"jsonrpc": "2.0", "id": None,
+                         "error": {"code": -32600,
+                                   "message": f"Batch size exceeds limit of {self.service.config.max_batch_size}"}},
+                        member=member,
+                    )
+                replies: List[Dict[str, Any]] = [r for r in (self.service.handle(member, m) for m in message) if r]
+                return self._send(200, replies, member=member) if replies else self._send(202, member=member)
+            reply = self.service.handle(member, message)
+            return self._send(200, reply, member=member) if reply is not None else self._send(202, member=member)
+        finally:
+            self.service.inflight.release()
 
 
 def run_server(vault: SQLiteMemoryVault, config: HTTPConfig, host: str = "127.0.0.1", port: int = 8080) -> None:
@@ -258,7 +324,18 @@ def run_server(vault: SQLiteMemoryVault, config: HTTPConfig, host: str = "127.0.
     httpd = SharedVaultHTTPServer((host, port), service)
     LOG.info("kibisis-mcp-http %s serving scope %r for %d member(s) on %s:%d", _server_version(), config.scope,
              len(service.servers), host, port)
+    prev_sigterm = None
+    in_main_thread = threading.current_thread() is threading.main_thread()
+    if in_main_thread and hasattr(signal, "SIGTERM"):
+        def _on_sigterm(_signum: int, _frame: Any) -> None:
+            threading.Thread(target=httpd.shutdown, daemon=True).start()
+
+        prev_sigterm = signal.signal(signal.SIGTERM, _on_sigterm)
     try:
         httpd.serve_forever()
+    except KeyboardInterrupt:
+        pass
     finally:
+        if in_main_thread and prev_sigterm is not None:
+            signal.signal(signal.SIGTERM, prev_sigterm)
         httpd.server_close()

@@ -402,7 +402,8 @@ class TombstoneMixin:
                     raise KeyError(f"Entity not found: {category}:{key} [scope={scope}]")
                 content = stored_content
 
-            assert content is not None
+            if content is None:
+                raise ValueError(f"Cannot tombstone {category}:{key} [scope={scope}] without content.")
             plain_exact, plain_canonical = value_digests(content)
             val_hash, can_hash = self._stored_digests(plain_exact, plain_canonical)
             target_matches = False
@@ -742,33 +743,34 @@ class TombstoneMixin:
         transaction the scrub had open is rolled back before the error is raised, so the connection
         is never left inside it.
         """
-        if self._conn.in_transaction:
-            self._owe_scrub(self._conn.cursor())
-            return
-        covered = self._scrub_debt_mark()  # the debt this scrub pays: the one recorded before it starts
-        try:
-            self._conn.execute("INSERT INTO entities_fts(entities_fts) VALUES ('rebuild')")
-            self._conn.execute("INSERT INTO entities_fts(entities_fts) VALUES ('optimize')")
-            self._conn.commit()
-            if self._search_index or self._term_index:
-                self._rebuild_search_index()
-            if self.db_path != ":memory:":
-                self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-                self._conn.execute("VACUUM")
-                self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-            if self.scrub_owed() and covered is not None:
-                with self._write_tx() as cursor:  # paid: the erased bytes are gone from the file and the WAL
-                    self._ensure_scrub_debt_table(cursor)
-                    # Compare and clear: an erasure committed since ``covered`` was read changed the
-                    # mark, and its bytes may have been written after the VACUUM; it stays owed.
-                    cursor.execute(
-                        f"DELETE FROM {self._SCRUB_DEBT_TABLE} WHERE id = 1 AND generation = ? AND requested_at = ?",
-                        covered,
-                    )
+        with self._op_lock:
+            if self._conn.in_transaction:
+                self._owe_scrub(self._conn.cursor())
+                return
+            covered = self._scrub_debt_mark()  # the debt this scrub pays: the one recorded before it starts
+            try:
+                self._conn.execute("INSERT INTO entities_fts(entities_fts) VALUES ('rebuild')")
+                self._conn.execute("INSERT INTO entities_fts(entities_fts) VALUES ('optimize')")
+                self._conn.commit()
+                if self._search_index or self._term_index:
+                    self._rebuild_search_index()
                 if self.db_path != ":memory:":
                     self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-        except BaseException:
-            self._leave_failed_transaction()
-            raise
-        if self.db_path != ":memory:":
-            self._restrict_permissions()
+                    self._conn.execute("VACUUM")
+                    self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                if self.scrub_owed() and covered is not None:
+                    with self._write_tx() as cursor:  # paid: the erased bytes are gone from the file and the WAL
+                        self._ensure_scrub_debt_table(cursor)
+                        # Compare and clear: an erasure committed since ``covered`` was read changed the
+                        # mark, and its bytes may have been written after the VACUUM; it stays owed.
+                        cursor.execute(
+                            f"DELETE FROM {self._SCRUB_DEBT_TABLE} WHERE id = 1 AND generation = ? AND requested_at = ?",
+                            covered,
+                        )
+                    if self.db_path != ":memory:":
+                        self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            except BaseException:
+                self._leave_failed_transaction()
+                raise
+            if self.db_path != ":memory:":
+                self._restrict_permissions()

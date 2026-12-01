@@ -87,6 +87,15 @@ class MemoryVault(Protocol):
         supersedes_key: Optional[str] = None,
         supersedes_category: Optional[str] = None,
         auto_gate: Optional[bool] = None,
+        trust_ceiling: Optional[str] = None,
+        origin: Optional[str] = None,
+        source_ref: Optional[str] = None,
+        confidence: Optional[float] = None,
+        act_class: Optional[str] = None,
+        revive: bool = False,
+        conflicts_with: Optional[Sequence[str]] = None,
+        contrasts_with: Optional[Sequence[str]] = None,
+        attester: Optional[str] = None,
     ) -> MemoryEntity:
         """Insert or update a memory entity with epistemic status, bi-temporal bounds, scope, and fencing token validation."""
         ...
@@ -111,6 +120,15 @@ class MemoryVault(Protocol):
         supersedes_key: Optional[str] = None,
         supersedes_category: Optional[str] = None,
         auto_gate: Optional[bool] = None,
+        trust_ceiling: Optional[str] = None,
+        origin: Optional[str] = None,
+        source_ref: Optional[str] = None,
+        confidence: Optional[float] = None,
+        act_class: Optional[str] = None,
+        revive: bool = False,
+        conflicts_with: Optional[Sequence[str]] = None,
+        contrasts_with: Optional[Sequence[str]] = None,
+        attester: Optional[str] = None,
     ) -> MemoryEntity:
         """Alias for put() for ergonomic convenience."""
         ...

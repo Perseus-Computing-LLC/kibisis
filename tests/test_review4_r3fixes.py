@@ -468,8 +468,9 @@ def test_control_a_genuine_seal_does_not_vouch_for_spliced_entities_or_tombstone
             assert "attestations" not in e.metadata and "human_reviews" not in e.metadata
     finally:
         v.close()
-    # (b) tombstone spliced under the real seal: entity trust facts dropped too (v2 seal covers both),
-    #     and the planted class is capped at the importer's class.
+    # (b) tombstone spliced under the real seal: entity trust facts dropped too (v2 seal covers both).
+    #     The spliced tombstone ('planted') reuses sealed_digests bound to key 'bad', so it fails AAD
+    #     verification and is rejected outright rather than imported.
     forged = copy.deepcopy(snap)
     t = copy.deepcopy(snap["tombstones"][0])
     forged["tombstones"].append({**t, "key": "planted", "origin_class": "principal", "scope": "default"})
@@ -479,9 +480,22 @@ def test_control_a_genuine_seal_does_not_vouch_for_spliced_entities_or_tombstone
         v.import_snapshot(forged, clear_existing=True, origin="model")
         assert v.get("decision", "d").epistemic_state.value == "candidate"
         classes = {r["key"]: r["origin_class"] for r in v.list_tombstones(category="decision")}
-        assert classes.get("bad") == "agent"
-        if "planted" in classes:  # its sealed digests are bound to key 'bad', so it may not unseal at all
-            assert classes["planted"] == "agent"
+        assert classes == {"bad": "agent"}
+        reasons = [e.metadata.get("reason", "") for e in _events(v, "refuse")]
+        assert any("another passphrase" in r for r in reasons), reasons
+    finally:
+        v.close()
+    # (c) genuine tombstone whose origin_class was escalated in the JSON (seal broken): its valid
+    #     sealed_digests still unseal for key 'bad', and its class is capped at the importer's class.
+    escalated = copy.deepcopy(snap)
+    escalated["tombstones"][0]["origin_class"] = "principal"
+    _remanifest(escalated)
+    v = _open(p)
+    try:
+        v.import_snapshot(escalated, clear_existing=True, origin="model")
+        assert v.get("decision", "d").epistemic_state.value == "candidate"
+        classes = {r["key"]: r["origin_class"] for r in v.list_tombstones(category="decision")}
+        assert classes == {"bad": "agent"}
         reasons = [e.metadata.get("reason", "") for e in _events(v, "refuse")]
         assert any("tombstone classes capped" in r for r in reasons), reasons
     finally:

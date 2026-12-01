@@ -66,26 +66,33 @@ def test_write_without_a_token_is_refused_and_changes_nothing(vault):
     assert not vault._conn.in_transaction
 
 
-@pytest.mark.parametrize("with_holder", [True, False])
-def test_write_with_the_current_token_is_accepted(vault, coordinator, with_holder):
+def test_write_with_the_current_token_is_accepted(vault, coordinator):
     lease = coordinator.acquire(RESOURCE, "worker-a", ttl_seconds=30)
-    entity = vault.put("notes", "k", "v1", **fence(lease, with_holder))
+    entity = vault.put("notes", "k", "v1", **fence(lease, with_holder=True))
     assert entity.version == 1
     assert vault.get("notes", "k").content == "v1"
 
 
-@pytest.mark.parametrize("with_holder", [True, False])
-def test_stale_token_after_a_takeover_is_refused(vault, coordinator, with_holder):
+def test_enforce_fencing_requires_holder_id(vault, coordinator):
+    lease = coordinator.acquire(RESOURCE, "worker-a", ttl_seconds=30)
+    before = state(vault)
+    with pytest.raises(LeaseConflictError, match="holder_id"):
+        vault.put("notes", "k", "v1", **fence(lease, with_holder=False))
+    assert state(vault) == before
+    assert not vault._conn.in_transaction
+
+
+def test_stale_token_after_a_takeover_is_refused(vault, coordinator):
     a = coordinator.acquire(RESOURCE, "worker-a", ttl_seconds=30)
-    vault.put("notes", "k", "from a", **fence(a, with_holder))
+    vault.put("notes", "k", "from a", **fence(a, with_holder=True))
     assert coordinator.release(a)
     b = coordinator.acquire(RESOURCE, "worker-b", ttl_seconds=30)
     assert b.fencing_token == a.fencing_token + 1
-    vault.put("notes", "k", "from b", **fence(b, with_holder))
+    vault.put("notes", "k", "from b", **fence(b, with_holder=True))
 
     before = state(vault)
     with pytest.raises(LeaseConflictError):
-        vault.put("notes", "k", "late write from a", **fence(a, with_holder))
+        vault.put("notes", "k", "late write from a", **fence(a, with_holder=True))
     assert state(vault) == before
     assert vault.get("notes", "k").content == "from b"
     assert not vault._conn.in_transaction
@@ -142,13 +149,12 @@ class _SpyCoordinator(FileLeaseCoordinator):
         return super().get_lease(resource)
 
 
-@pytest.mark.parametrize("with_holder", [True, False])
-def test_token_is_checked_while_the_vault_holds_its_write_lock(with_holder):
+def test_token_is_checked_while_the_vault_holds_its_write_lock():
     spy = _SpyCoordinator()
     v = SQLiteMemoryVault(":memory:", coordinator=spy, enforce_fencing=True)
     lease = spy.acquire(RESOURCE, "worker-a", ttl_seconds=30)
     spy.vault = v
-    v.put("notes", "k", "v", **fence(lease, with_holder))
+    v.put("notes", "k", "v", **fence(lease, with_holder=True))
     assert spy.in_transaction == [True]
     v.close()
     spy.close()

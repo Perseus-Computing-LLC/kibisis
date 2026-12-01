@@ -24,6 +24,8 @@ from ._vault_crypto import EntryIntegrityError
 from ._vault_review import ORIGINS as VALID_ORIGINS
 from .models import EpistemicState
 
+_AUDIT_EXPORT_PAGE_SIZE = 10_000
+
 #: AAD of a snapshot's trust seal (see ``export_snapshot``).
 _TRUST_SEAL_AAD = b"kibisis snapshot trust seal v1"
 
@@ -91,87 +93,145 @@ class SnapshotMixin:
         Computes a SHA-256 integrity manifest over the exported payload.
         If path is provided, writes the serialized JSON atomically to disk.
         """
-        cursor = self._conn.cursor()
+        with self._op_lock:
+            cursor = self._conn.cursor()
 
-        if scope and scope != "*":
-            cursor.execute(
-                """
-                SELECT category, key, content, metadata_json, version, archived,
-                       created_at, updated_at, is_encrypted, encrypted_envelope_json,
-                       scope, epistemic_state, valid_from, valid_until, tenant_sig, origin
-                FROM entities
-                WHERE scope = ?
-                ORDER BY scope, category, key
-                """,
-                (scope,),
-            )
-        else:
-            cursor.execute(
-                """
-                SELECT category, key, content, metadata_json, version, archived,
-                       created_at, updated_at, is_encrypted, encrypted_envelope_json,
-                       scope, epistemic_state, valid_from, valid_until, tenant_sig, origin
-                FROM entities
-                ORDER BY scope, category, key
-                """
-            )
+            if scope and scope != "*":
+                cursor.execute(
+                    """
+                    SELECT category, key, content, metadata_json, version, archived,
+                           created_at, updated_at, is_encrypted, encrypted_envelope_json,
+                           scope, epistemic_state, valid_from, valid_until, tenant_sig, origin
+                    FROM entities
+                    WHERE scope = ?
+                    ORDER BY scope, category, key
+                    """,
+                    (scope,),
+                )
+            else:
+                cursor.execute(
+                    """
+                    SELECT category, key, content, metadata_json, version, archived,
+                           created_at, updated_at, is_encrypted, encrypted_envelope_json,
+                           scope, epistemic_state, valid_from, valid_until, tenant_sig, origin
+                    FROM entities
+                    ORDER BY scope, category, key
+                    """
+                )
 
-        raw_entities = cursor.fetchall()
-        entities_data = []
-        unreadable = 0
-        for r in raw_entities:
-            try:
-                content = self._open_entry(r)
-            except EntryIntegrityError as exc:
-                self._note_integrity_failure(r, exc)  # logged, counted; raised under strict=True
-                if self.strict:
-                    raise
-                unreadable += 1  # failed its integrity check; never exported
-                continue
-            entities_data.append({
-                "category": r["category"],
-                "key": r["key"],
-                "content": content,
-                "metadata": json.loads(r["metadata_json"]),
-                "version": r["version"],
-                "archived": bool(r["archived"]),
-                "created_at": r["created_at"],
-                "updated_at": r["updated_at"],
-                "scope": r["scope"],
-                "epistemic_state": r["epistemic_state"],
-                "valid_from": r["valid_from"],
-                "valid_until": r["valid_until"],
-                # K-R1: who wrote it and from where, so a restore keeps the entry's trust class.
-                "origin": r["origin"],
-                "author_id": (json.loads(r["metadata_json"] or "{}") or {}).get("author_id"),
-            })
+            raw_entities = cursor.fetchall()
+            entities_data = []
+            unreadable = 0
+            for r in raw_entities:
+                try:
+                    content = self._open_entry(r)
+                except EntryIntegrityError as exc:
+                    self._note_integrity_failure(r, exc)  # logged, counted; raised under strict=True
+                    if self.strict:
+                        raise
+                    unreadable += 1  # failed its integrity check; never exported
+                    continue
+                meta = json.loads(r["metadata_json"] or "{}")
+                entities_data.append({
+                    "category": r["category"],
+                    "key": r["key"],
+                    "content": content,
+                    "metadata": meta,
+                    "version": r["version"],
+                    "archived": bool(r["archived"]),
+                    "created_at": r["created_at"],
+                    "updated_at": r["updated_at"],
+                    "scope": r["scope"],
+                    "epistemic_state": r["epistemic_state"],
+                    "valid_from": r["valid_from"],
+                    "valid_until": r["valid_until"],
+                    # K-R1: who wrote it and from where, so a restore keeps the entry's trust class.
+                    "origin": r["origin"],
+                    "author_id": (meta if isinstance(meta, dict) else {}).get("author_id"),
+                })
 
-        cursor.execute(
-            """
-            SELECT category, key, value_sha256, canonical_sha256, reason, author_id, created_at, scope,
-                   sealed_digests, origin_class
-            FROM rejected_value_tombstones
-            ORDER BY category, key, scope
-            """
-        )
-        tombstones_data = [
-            {
-                "category": r["category"],
-                "key": r["key"],
-                "value_sha256": r["value_sha256"],
-                "canonical_sha256": r["canonical_sha256"],
-                "reason": r["reason"],
-                "author_id": r["author_id"],
-                "created_at": r["created_at"],
-                "scope": r["scope"],
-                "sealed_digests": r["sealed_digests"],
-                "origin_class": r["origin_class"],
-            }
-            for r in cursor.fetchall()
-        ]
+            if scope and scope != "*":
+                cursor.execute(
+                    """
+                    SELECT category, key, value_sha256, canonical_sha256, reason, author_id, created_at, scope,
+                           sealed_digests, origin_class
+                    FROM rejected_value_tombstones
+                    WHERE scope = ?
+                    ORDER BY category, key, scope
+                    """,
+                    (scope,),
+                )
+            else:
+                cursor.execute(
+                    """
+                    SELECT category, key, value_sha256, canonical_sha256, reason, author_id, created_at, scope,
+                           sealed_digests, origin_class
+                    FROM rejected_value_tombstones
+                    ORDER BY category, key, scope
+                    """
+                )
+            tombstones_data = [
+                {
+                    "category": r["category"],
+                    "key": r["key"],
+                    "value_sha256": r["value_sha256"],
+                    "canonical_sha256": r["canonical_sha256"],
+                    "reason": r["reason"],
+                    "author_id": r["author_id"],
+                    "created_at": r["created_at"],
+                    "scope": r["scope"],
+                    "sealed_digests": r["sealed_digests"],
+                    "origin_class": r["origin_class"],
+                }
+                for r in cursor.fetchall()
+            ]
 
-        audit_events = self.list_audit_events(limit=1_000_000)
-        events_data = [ev.model_dump() for ev in audit_events]
+            events_data: List[Dict[str, Any]] = []
+            after_seq = 0
+            page_size = _AUDIT_EXPORT_PAGE_SIZE
+            while True:
+                if scope and scope != "*":
+                    rows = cursor.execute(
+                        """
+                        SELECT sequence, timestamp, action, category, key, scope, value_sha256, prev_hash,
+                               event_hash, author_id, metadata_json, format
+                        FROM audit_journal
+                        WHERE sequence > ? AND scope = ?
+                        ORDER BY sequence ASC
+                        LIMIT ?
+                        """,
+                        (after_seq, scope, page_size),
+                    ).fetchall()
+                else:
+                    rows = cursor.execute(
+                        """
+                        SELECT sequence, timestamp, action, category, key, scope, value_sha256, prev_hash,
+                               event_hash, author_id, metadata_json, format
+                        FROM audit_journal
+                        WHERE sequence > ?
+                        ORDER BY sequence ASC
+                        LIMIT ?
+                        """,
+                        (after_seq, page_size),
+                    ).fetchall()
+                for r in rows:
+                    events_data.append({
+                        "sequence": r["sequence"],
+                        "timestamp": r["timestamp"],
+                        "action": r["action"],
+                        "category": r["category"],
+                        "key": r["key"],
+                        "scope": r["scope"],
+                        "value_sha256": r["value_sha256"],
+                        "prev_hash": r["prev_hash"],
+                        "event_hash": r["event_hash"],
+                        "author_id": r["author_id"],
+                        "metadata": json.loads(r["metadata_json"]),
+                        "format": r["format"],
+                    })
+                    after_seq = int(r["sequence"])
+                if len(rows) < page_size:
+                    break
 
         snapshot: Dict[str, Any] = {
             "format_version": "1.1",
@@ -354,9 +414,6 @@ class SnapshotMixin:
         foreign_tombstones = 0
         capped_tombstones = 0
         scheme = data.get("digest_scheme", "sha256")
-        same_key = (
-            scheme == "hmac-sha256" and self._digest_key is not None and data.get("digest_key_id") == self._digest_key_id()
-        )
         # Attestations and reviews are facts this vault's people established. They are taken from a
         # snapshot only when its trust seal opens under this passphrase (so it was written by this vault
         # or one sharing the passphrase) and it is whole (manifest present and verified). The digest key
@@ -365,8 +422,17 @@ class SnapshotMixin:
         same_vault = seal_level is not None
         keep_trust_facts = same_vault and manifest_verified
         keep_tombstone_classes = seal_level == "full" and manifest_verified
+        # Never trust cleartext digest_key_id to accept unsealed hmac-sha256 tombstones; require
+        # an authenticated full trust seal or valid sealed_digests under this vault's key.
+        same_key = (
+            scheme == "hmac-sha256"
+            and self._digest_key is not None
+            and data.get("digest_key_id") == self._digest_key_id()
+            and keep_tombstone_classes
+        )
         stripped_trust_facts = 0
         protected_rows = 0
+        cleared_any = False
         # One transaction for the whole restore (R2-A7): tombstones, the clearing, every entity and
         # every refusal record commit together or not at all, so an error part-way leaves the vault as
         # it was. Nested writes below join this transaction (see ``_write_tx``).
@@ -376,7 +442,17 @@ class SnapshotMixin:
                 t_scope, t_category, t_key = ts.get("scope", "default"), ts["category"], ts["key"]
                 exact, canonical = ts["value_sha256"], ts.get("canonical_sha256", "")
                 sealed = ts.get("sealed_digests")
-                if not same_key:
+                if same_key:
+                    if not sealed:
+                        foreign_tombstones += 1
+                        continue
+                    plain_same = self._unseal_digests(t_scope, t_category, t_key, sealed)
+                    if plain_same is None:
+                        foreign_tombstones += 1
+                        continue
+                    exact, canonical = self._stored_digests(*plain_same)
+                    sealed = self._seal_digests(t_scope, t_category, t_key, *plain_same)
+                else:
                     plain: Optional[Tuple[str, str]] = None
                     if scheme == "sha256":
                         plain = (exact, canonical)
@@ -436,7 +512,8 @@ class SnapshotMixin:
                     )
             if clear_existing:
                 cursor.execute("SELECT category, key, scope FROM entities")
-                for row in cursor.fetchall():
+                cleared_rows = cursor.fetchall()
+                for row in cleared_rows:
                     self._record_audit_event(
                         cursor=cursor,
                         action="purge",
@@ -446,10 +523,14 @@ class SnapshotMixin:
                         value_sha256="",
                         metadata={"reason": "import_snapshot clear_existing"},
                     )
-                cursor.execute("DELETE FROM entities")
-                # entities_fts is an external-content index kept in step by triggers; rebuild it
-                # from the (now empty) content table rather than deleting index rows directly.
-                cursor.execute("INSERT INTO entities_fts(entities_fts) VALUES('rebuild')")
+                if cleared_rows:
+                    cleared_any = True
+                    cursor.execute("DELETE FROM entities")
+                    # entities_fts is an external-content index kept in step by triggers; rebuild it
+                    # from the (now empty) content table rather than deleting index rows directly.
+                    cursor.execute("INSERT INTO entities_fts(entities_fts) VALUES('rebuild')")
+                    if self.db_path != ":memory:":
+                        self._owe_scrub(cursor)
 
             if foreign_tombstones:
                 logger.warning(
@@ -568,6 +649,8 @@ class SnapshotMixin:
                     scope="*",
                     detail={"tombstones": capped_tombstones, "importer_class": importer_class},
                 )
+        if cleared_any and self.db_path != ":memory:":
+            self.scrub()
         if protected_rows:
             logger.warning("import_snapshot: %d entities were not restored over a person's live entries", protected_rows)
         return imported_count

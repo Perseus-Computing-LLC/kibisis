@@ -9,7 +9,7 @@ and its tests are in [`tests/test_aml_adapter.py`](../../tests/test_aml_adapter.
 | Method | Path | Auth |
 | --- | --- | --- |
 | `GET` | `/health` (also `/`, `/v1/health`) | none |
-| `POST` | `/v1/memories/add` (alias `/add`) | `Authorization: Token <key>`, `Bearer <key>` or `X-Api-Key: <key>` |
+| `POST` | `/v1/memories/add` (alias `/add`) | `Authorization: Token <key>`, `Authorization: Bearer <key>`, or `X-Api-Key: <key>` |
 | `POST` | `/v1/memories/search` (alias `/search`) | same |
 
 ## Method
@@ -35,7 +35,9 @@ and its tests are in [`tests/test_aml_adapter.py`](../../tests/test_aml_adapter.
     where lines are skipped.
   * Up to `top_k` groups are returned, best hit first. The Answer step keeps whatever prefix of them fits its
     context budget.
-* No model is called. Stored text is never summarised or rewritten.
+* By default no model is called and stored text is never summarised or rewritten. Passing `--dense MODEL` (with
+  the optional `kibisis[dense]` extra) adds a local ONNX dense retrieval leg fused with BM25; dense vectors are
+  cached in an unencrypted SQLite file (`0600`) under `--dense-cache-dir` (default `<data-dir>/_dense_cache`).
 
 ## Run
 
@@ -70,6 +72,18 @@ Options (`python -m kibisis aml-serve --help`):
   touches the vault file's modification time). Only regular files that are vaults of this server (`<32 hex>.kib`
   with the expected header) are ever deleted; a vault with a request inside it is skipped until the next sweep.
   `0` keeps everything. Default 28.
+* `--word-forms`: expand alphabetic query words with Porter-stem prefixes (opt-in, off by default).
+* `--resolve-dates`: append resolved ISO dates next to relative date phrases when rendering search hits
+  (opt-in, off by default).
+* `--fill-tokens`: expand matched chunks and backfill unmatched chunks up to this approximate token budget
+  (opt-in, default `0` = off).
+* `--dense MODEL`: enable an optional local ONNX embedding retrieval leg (`fastembed` via `kibisis[dense]`;
+  off by default).
+* `--dense-fusion {rrf,weighted}` (default `rrf`) and `--dense-weight FLOAT` (default `1.0`): configure hybrid
+  BM25 + dense score fusion when `--dense` is set.
+* `--dense-cache-dir PATH`: directory for the unencrypted SQLite vector cache (`0600`, default
+  `<data-dir>/_dense_cache`). Note that cached vectors are not SQLCipher-encrypted and are pruned alongside idle
+  retention sweeps.
 
 Evaluation content is never logged; each request logs one line with its operation, status and latency.
 Without a credential every `POST` is `401`, whatever the path; refusals sent before the body is read (`401`,

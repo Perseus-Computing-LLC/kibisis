@@ -212,14 +212,22 @@ def _aml_serve(args: argparse.Namespace) -> int:
     # Evaluation traffic is not mirrored into an operator's Argus ledger unless ARGUS_LEDGER_PATH says so.
     os.environ.setdefault("ARGUS_LEDGER_PATH", "")
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
-    digest = _aml_key_sha256(args)
+    try:
+        digest = _aml_key_sha256(args)
+    except (OSError, ValueError) as exc:
+        print(f"aml-serve: {exc}", file=sys.stderr)
+        return 2
     if not digest:
         print("aml-serve: no Memory System Key: set KIBISIS_AML_KEY_SHA256 (hex SHA-256 of the key), "
               "KIBISIS_AML_KEY_FILE (a mode-600 file holding the key) or KIBISIS_AML_KEY", file=sys.stderr)
         return 2
     passphrase = None
     if not args.plaintext:
-        passphrase = resolve_passphrase()
+        try:
+            passphrase = resolve_passphrase()
+        except (OSError, ValueError) as exc:
+            print(f"aml-serve: {exc}", file=sys.stderr)
+            return 2
         if not passphrase:
             print("aml-serve: no vault key: set KIBISIS_PASSPHRASE_FILE or KIBISIS_PASSPHRASE, "
                   "or pass --plaintext to store evaluation data unencrypted", file=sys.stderr)
@@ -259,13 +267,27 @@ def _mcp_http_serve(args: argparse.Namespace) -> int:
     except (OSError, ValueError, ConfigError, EncryptionRequiredError) as exc:
         print(f"mcp-http-serve: {exc}", file=sys.stderr)
         return 2
-    if not vault.encrypted_at_rest and not args.plaintext:
-        print("mcp-http-serve: the vault is not encrypted at rest (needs sqlcipher3 and a key); "
-              "pass --plaintext to serve it anyway", file=sys.stderr)
-        return 2
-    config = HTTPConfig(members=members, scope=scope, allowed_origins=tuple(args.allow_origin or ()),
-                        max_body_bytes=args.max_body_bytes, socket_timeout=args.socket_timeout)
-    run_server(vault, config, host=args.host, port=args.port)
+    try:
+        if not vault.encrypted_at_rest and not args.plaintext:
+            print("mcp-http-serve: the vault is not encrypted at rest (needs sqlcipher3 and a key); "
+                  "pass --plaintext to serve it anyway", file=sys.stderr)
+            return 2
+        try:
+            config = HTTPConfig(
+                members=members,
+                scope=scope,
+                allowed_origins=tuple(args.allow_origin or ()),
+                max_body_bytes=args.max_body_bytes,
+                socket_timeout=args.socket_timeout,
+                max_batch_size=args.max_batch_size,
+                max_inflight=args.max_inflight,
+            )
+        except ValueError as exc:
+            print(f"mcp-http-serve: {exc}", file=sys.stderr)
+            return 2
+        run_server(vault, config, host=args.host, port=args.port)
+    finally:
+        vault.close()
     return 0
 
 
@@ -394,6 +416,8 @@ def main(argv: list[str] | None = None) -> int:
     h.add_argument("--allow-origin", action="append", default=None,
                    help="a browser Origin to accept (repeatable); requests with any other Origin get 403")
     h.add_argument("--max-body-bytes", type=int, default=1 << 20, help="largest request body (default: 1 MiB)")
+    h.add_argument("--max-batch-size", type=int, default=32, help="largest JSON-RPC batch array (default: 32)")
+    h.add_argument("--max-inflight", type=int, default=32, help="concurrent requests processed at once (default: 32)")
     h.add_argument("--socket-timeout", type=float, default=30.0, help="idle connection timeout, seconds (default: 30)")
     h.add_argument("--plaintext", action="store_true", help="serve a vault that is not encrypted at rest")
     h.set_defaults(func=_mcp_http_serve)

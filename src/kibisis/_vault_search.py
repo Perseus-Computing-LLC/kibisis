@@ -314,23 +314,45 @@ class SearchRecallMixin:
         the query's words up there and opens only the entries it returns (``term_index=False`` at open
         searches by opening every entry instead, at a cost that grows with the vault).
         """
-        terms, rows = self._ranked_rows(
-            query, category, limit, scope, epistemic_state, as_of_valid_time, include_unverified, active_only,
-            match, _ENTITY_COLUMNS, snippets=True, word_forms=word_forms,
-        )
+        if limit <= 0:
+            return []
         bounded = _bounded(tenant_id, principal_id, authorized_lineage_roots)
-        results: List[SearchResult] = []
-        patterns = _snippet_patterns(terms, word_forms=word_forms) if any(snip is None for _, _, snip in rows) else None
-        for r, score, snip in rows:
-            if bounded and not _within_bounds(r, tenant_id, principal_id, authorized_lineage_roots):
-                continue  # outside the caller's tenant, principal or lineage: never opened
-            content = self._readable_content(r)
-            if content is None:
-                continue  # failed its integrity check: tampered, damaged, or moved from another entry
-            if snip is None:
-                snip = _snippet(content, patterns)
-            results.append(SearchResult(entity=self._entity(r, content), rank_score=float(score), snippet=str(snip)))
-        return results
+        with self._op_lock:
+            fetch_limit = _EVERY_MATCH if bounded else limit
+            terms, rows = self._ranked_rows(
+                query, category, fetch_limit, scope, epistemic_state, as_of_valid_time, include_unverified, active_only,
+                match, _ENTITY_COLUMNS, snippets=True, word_forms=word_forms,
+            )
+
+            def _collect(candidate_rows: Sequence[Tuple[Any, float, Optional[str]]]) -> List[SearchResult]:
+                out: List[SearchResult] = []
+                patterns = (
+                    _snippet_patterns(terms, word_forms=word_forms)
+                    if any(snip is None for _, _, snip in candidate_rows)
+                    else None
+                )
+                for r, score, snip in candidate_rows:
+                    if bounded and not _within_bounds(r, tenant_id, principal_id, authorized_lineage_roots):
+                        continue  # outside the caller's tenant, principal or lineage: never opened
+                    content = self._readable_content(r)
+                    if content is None:
+                        continue  # failed its integrity check: tampered, damaged, or moved from another entry
+                    if snip is None:
+                        snip = _snippet(content, patterns)
+                    out.append(SearchResult(entity=self._entity(r, content), rank_score=float(score), snippet=str(snip)))
+                    if len(out) >= limit:
+                        break
+                return out
+
+            results = _collect(rows)
+            if not bounded and len(results) < limit and len(rows) == fetch_limit:
+                # Some top rows failed integrity; expand to the full ranked set so valid matches fill ``limit``.
+                _, all_rows = self._ranked_rows(
+                    query, category, _EVERY_MATCH, scope, epistemic_state, as_of_valid_time, include_unverified, active_only,
+                    match, _ENTITY_COLUMNS, snippets=True, word_forms=word_forms,
+                )
+                results = _collect(all_rows)
+            return results
 
     def recall(
         self,
@@ -339,6 +361,7 @@ class SearchRecallMixin:
         limit: int = 10,
         scope: Optional[str] = "default",
         epistemic_state: Optional[str] = None,
+        epistemic_states: Optional[Sequence[str]] = None,
         as_of_valid_time: Optional[float] = None,
         active_only: bool = True,
         tenant_id: Optional[str] = None,
@@ -367,7 +390,9 @@ class SearchRecallMixin:
         read the index that found it: a query word is covered wherever the index matched it (category,
         key, content or scope, with the index's folding of case and accents), and ``n_matched``, the mean
         and the deviation are those of the whole matched set, so a hit's verdict does not change with
-        ``limit``. ``ttl_seconds`` maps an origin class to a maximum age since ``last_verified_at`` (else
+        ``limit``. ``epistemic_states`` filters the pool *before* K-R4 dominance gating and truncation so
+        excluded states (e.g. ``candidate`` when ``include_candidates=False``) cannot starve allowed
+        entries. ``ttl_seconds`` maps an origin class to a maximum age since ``last_verified_at`` (else
         ``updated_at``); older entries are withheld as ``stale``.
 
         ``prefer_recent`` re-orders the hits that passed the gate and changes nothing about which pass: a
@@ -397,237 +422,240 @@ class SearchRecallMixin:
             raise ValueError("recall is bound to one scope; '*' is not available here")
         if recency_half_life_days <= 0 or recency_boost_bp < 0:
             raise ValueError("recency_half_life_days must be above zero and recency_boost_bp must not be negative")
+        effective_scope = "default" if scope is None or scope == "" else scope
         digest_chars = max(0, int(withheld_digest_chars))
-        # Every match is ranked and gated, on columns that are not sealed: the verdict for a hit must not
-        # depend on how many the caller asked for. Entries are opened further down, a few of them.
-        fts_terms, ranked = self._ranked_rows(
-            query, category, _EVERY_MATCH, scope, epistemic_state, as_of_valid_time, True, active_only, match,
-            _GATE_COLUMNS, snippets=False, word_forms=word_forms,
+        filtered_states: Optional[Tuple[str, ...]] = (
+            tuple(str(s) for s in epistemic_states) if epistemic_states is not None else None
         )
-        if _bounded(tenant_id, principal_id, authorized_lineage_roots):
-            # Outside the caller's tenant, principal or lineage: not a match, and never opened.
-            ranked = [x for x in ranked if _within_bounds(x[0], tenant_id, principal_id, authorized_lineage_roots)]
-        rows = [x[0] for x in ranked]
-        scores = [float(x[1]) for x in ranked]
-        n = len(rows)
-        refs = [f"{r['category']}:{r['key']}" for r in rows]
-        terms = [t.lower() for t in _search_terms(query, "any")]
-        cursor = self._conn.cursor()
-        if scope is None:
-            cursor.execute("SELECT COUNT(*) FROM entities WHERE archived = 0 AND epistemic_state != 'revoked'")
-        else:
-            cursor.execute(
-                "SELECT COUNT(*) FROM entities WHERE archived = 0 AND epistemic_state != 'revoked' AND scope = ?", (scope,)
+        with self._op_lock:
+            # Every match is ranked and gated, on columns that are not sealed: the verdict for a hit must not
+            # depend on how many the caller asked for. Entries are opened further down, a few of them.
+            fts_terms, ranked = self._ranked_rows(
+                query, category, _EVERY_MATCH, effective_scope, epistemic_state, as_of_valid_time, True, active_only, match,
+                _GATE_COLUMNS, snippets=False, word_forms=word_forms, epistemic_states=filtered_states,
             )
-        n_store = int(cursor.fetchone()[0])
-        now = time.time()
+            if _bounded(tenant_id, principal_id, authorized_lineage_roots):
+                # Outside the caller's tenant, principal or lineage: not a match, and never opened.
+                ranked = [x for x in ranked if _within_bounds(x[0], tenant_id, principal_id, authorized_lineage_roots)]
+            rows = [x[0] for x in ranked]
+            scores = [float(x[1]) for x in ranked]
+            n = len(rows)
+            refs = [f"{r['category']}:{r['key']}" for r in rows]
+            terms = [t.lower() for t in _search_terms(query, "any")]
+            cursor = self._conn.cursor()
+            cursor.execute(
+                "SELECT COUNT(*) FROM entities WHERE archived = 0 AND epistemic_state != 'revoked' AND scope = ?",
+                (effective_scope,),
+            )
+            n_store = int(cursor.fetchone()[0])
+            now = time.time()
 
-        mean = sum(scores) / n if n else 0.0
-        var = sum((x - mean) ** 2 for x in scores) / n if n else 0.0
-        std = var ** 0.5
-        # With four or more matches the z-score is meaningful. A crowd of tied scores carries no
-        # evidence that any one of them answers the query: every z is 0 and the default gate drops them.
-        use_z = n >= 4
-        # Per query word, the ids the index matches it in (None: every match holds it).
-        term_ids = self._coverage_sets(terms, match, scope, word_forms=word_forms) if n else []
+            mean = sum(scores) / n if n else 0.0
+            var = sum((x - mean) ** 2 for x in scores) / n if n else 0.0
+            std = var ** 0.5
+            # With four or more matches the z-score is meaningful. A crowd of tied scores carries no
+            # evidence that any one of them answers the query: every z is 0 and the default gate drops them.
+            use_z = n >= 4
+            # Per query word, the ids the index matches it in (None: every match holds it).
+            term_ids = self._coverage_sets(terms, match, effective_scope, word_forms=word_forms) if n else []
 
-        metas: Dict[int, Dict[str, Any]] = {}
+            metas: Dict[int, Dict[str, Any]] = {}
 
-        def _meta(i: int) -> Dict[str, Any]:
-            found = metas.get(i)
-            if found is None:
-                raw = rows[i]["metadata_json"]
-                found = metas[i] = (json.loads(raw) if raw else {}) or {}
-            return found
+            def _meta(i: int) -> Dict[str, Any]:
+                found = metas.get(i)
+                if found is None:
+                    raw = rows[i]["metadata_json"]
+                    found = metas[i] = (json.loads(raw) if raw else {}) or {}
+                return found
 
-        # Opened entries: position -> (whole row, content, snippet), or None when the entry cannot be read.
-        opened: Dict[int, Optional[Tuple[Any, str, Optional[str]]]] = {}
+            # Opened entries: position -> (whole row, content, snippet), or None when the entry cannot be read.
+            opened: Dict[int, Optional[Tuple[Any, str, Optional[str]]]] = {}
 
-        def _open(positions: Sequence[int]) -> None:
-            need = [i for i in positions if i not in opened]
-            if not need:
-                return
-            full = self._full_rows([rows[i]["id"] for i in need], _fts_query(fts_terms, match, word_forms=word_forms))
-            for i in need:
-                got = full.get(rows[i]["id"])
-                content = self._readable_content(got[0]) if got is not None else None
-                # None: gone since it was ranked, or failed its integrity check (tampered, damaged, moved).
-                opened[i] = None if got is None or content is None else (got[0], content, got[1])
+            def _open(positions: Sequence[int]) -> None:
+                need = [i for i in positions if i not in opened]
+                if not need:
+                    return
+                full = self._full_rows([rows[i]["id"] for i in need], _fts_query(fts_terms, match, word_forms=word_forms))
+                for i in need:
+                    got = full.get(rows[i]["id"])
+                    content = self._readable_content(got[0]) if got is not None else None
+                    # None: gone since it was ranked, or failed its integrity check (tampered, damaged, moved).
+                    opened[i] = None if got is None or content is None else (got[0], content, got[1])
 
-        # K-R3: conflicts among the verified entries in the matched set and their declared partners.
-        position = {ref: i for i, ref in enumerate(refs)}
-        conflict_sources: Dict[str, List[str]] = {}
-        verified = [i for i, r in enumerate(rows) if r["epistemic_state"] == EpistemicState.VERIFIED.value]
-        for i in verified:
-            for other_ref in _meta(i).get("conflicts_with") or []:
-                j = position.get(other_ref)
-                if j is None:
-                    c, k = other_ref.split(":", 1)
-                    other = self.get(c, k, scope=scope or "default") if scope is not None else None
-                    live = other is not None and other.epistemic_state == EpistemicState.VERIFIED and not other.archived
+            # K-R3: conflicts among the verified entries in the matched set and their declared partners.
+            position = {ref: i for i, ref in enumerate(refs)}
+            conflict_sources: Dict[str, List[str]] = {}
+            verified = [i for i, r in enumerate(rows) if r["epistemic_state"] == EpistemicState.VERIFIED.value]
+            for i in verified:
+                for other_ref in _meta(i).get("conflicts_with") or []:
+                    j = position.get(other_ref)
+                    if j is None:
+                        c, k = other_ref.split(":", 1)
+                        other = self.get(c, k, scope=effective_scope)
+                        live = other is not None and other.epistemic_state == EpistemicState.VERIFIED and not other.archived
+                    else:
+                        live = rows[j]["epistemic_state"] == EpistemicState.VERIFIED.value
+                    if not live:
+                        continue
+                    conflict_sources.setdefault(refs[i], []).append(other_ref)
+                    conflict_sources.setdefault(other_ref, []).append(refs[i])
+            slots: Dict[Tuple[str, str], List[int]] = {}
+            for i in verified:
+                slot = _meta(i).get("slot")
+                if slot:
+                    slots.setdefault((rows[i]["category"], str(slot)), []).append(i)
+            groups = [group for group in slots.values() if len(group) > 1]
+            if groups:
+                _open([i for group in groups for i in group])  # a slot conflict is a difference in content
+                for group in groups:
+                    readable = [i for i in group if opened[i] is not None]
+                    if len({opened[i][1] for i in readable}) > 1:  # type: ignore[index]
+                        for i in readable:
+                            mine = conflict_sources.setdefault(refs[i], [])
+                            mine.extend(refs[o] for o in readable if o != i and refs[o] not in mine)
+
+            # K-R4, for every match, in BM25 order.
+            coverage: List[int] = []
+            z_bps: List[Optional[int]] = []
+            reasons: List[str] = []  # "" for a hit that passed
+            passed: List[int] = []
+            conflicting: List[int] = []
+            n_conflict = n_gate = n_stale = 0
+            for i, r in enumerate(rows):
+                if terms:
+                    entity_id = r["id"]
+                    covered = sum(1 for ids in term_ids if ids is None or entity_id in ids)
+                    coverage_bp = int(round(10000 * covered / len(terms)))
                 else:
-                    live = rows[j]["epistemic_state"] == EpistemicState.VERIFIED.value
-                if not live:
-                    continue
-                conflict_sources.setdefault(refs[i], []).append(other_ref)
-                conflict_sources.setdefault(other_ref, []).append(refs[i])
-        slots: Dict[Tuple[str, str], List[int]] = {}
-        for i in verified:
-            slot = _meta(i).get("slot")
-            if slot:
-                slots.setdefault((rows[i]["category"], str(slot)), []).append(i)
-        groups = [group for group in slots.values() if len(group) > 1]
-        if groups:
-            _open([i for group in groups for i in group])  # a slot conflict is a difference in content
-            for group in groups:
-                readable = [i for i in group if opened[i] is not None]
-                if len({opened[i][1] for i in readable}) > 1:  # type: ignore[index]
-                    for i in readable:
-                        mine = conflict_sources.setdefault(refs[i], [])
-                        mine.extend(refs[o] for o in readable if o != i and refs[o] not in mine)
-
-        # K-R4, for every match, in BM25 order.
-        coverage: List[int] = []
-        z_bps: List[Optional[int]] = []
-        reasons: List[str] = []  # "" for a hit that passed
-        passed: List[int] = []
-        conflicting: List[int] = []
-        n_conflict = n_gate = n_stale = 0
-        for i, r in enumerate(rows):
-            if terms:
-                entity_id = r["id"]
-                covered = sum(1 for ids in term_ids if ids is None or entity_id in ids)
-                coverage_bp = int(round(10000 * covered / len(terms)))
-            else:
-                coverage_bp = 10000
-            z_bp: Optional[int] = (int(round(10000 * (scores[i] - mean) / std)) if std > 1e-9 else 0) if use_z else None
-            reason = ""
-            if refs[i] in conflict_sources:
-                reason = "conflict_unresolved"
-                n_conflict += 1
-                conflicting.append(i)
-            elif coverage_bp < min_coverage_bp or (z_bp is not None and z_bp > z_max_bp):
-                reason = "below_gate"
-                n_gate += 1
-            elif ttl_seconds:
-                klass = _meta(i).get("origin_class") or origin_class_of(r["origin"] or "unknown")
-                ttl = ttl_seconds.get(klass)
-                if ttl is not None:
-                    last = _meta(i).get("last_verified_at") or r["updated_at"] or r["created_at"]
-                    if last is not None and now - float(last) > float(ttl):
-                        reason = "stale"
-                        n_stale += 1
-            coverage.append(coverage_bp)
-            z_bps.append(z_bp)
-            reasons.append(reason)
-            if not reason:
-                passed.append(i)
-
-        # Order of the hits that passed: BM25, or BM25 times a recency factor. Never who passed.
-        boost: Dict[int, float] = {}
-        order = passed
-        if prefer_recent:
-            for i in passed:
-                at = rows[i]["updated_at"] or rows[i]["created_at"]
-                age_days = max(0.0, (now - float(at)) / 86400.0) if at is not None else None
-                boost[i] = 1.0 if age_days is None else (
-                    1.0 + (recency_boost_bp / 10000.0) * 2.0 ** (-age_days / float(recency_half_life_days))
-                )
-            order = sorted(passed, key=lambda i: scores[i] * boost[i])  # stable: ties keep BM25 order
-
-        results: List[SearchResult] = []
-        returned: List[int] = []
-        left_out: set = set()  # passed the gate, could not be read
-        patterns: Optional[Tuple[Any, Any]] = None
-        taken = 0
-        while len(results) < limit and taken < len(order):
-            batch = order[taken:taken + (limit - len(results))]
-            taken += len(batch)
-            _open(batch)
-            for i in batch:
-                got = opened[i]
-                if got is None:
-                    left_out.add(i)
-                    continue
-                row, content, snip = got
-                if snip is None:
-                    patterns = patterns or _snippet_patterns(fts_terms, word_forms=word_forms)
-                    snip = _snippet(content, patterns)
-                results.append(SearchResult(
-                    entity=self._entity(row, content), rank_score=scores[i] * boost.get(i, 1.0), snippet=str(snip)
-                ))
-                returned.append(i)
-
-        # What the receipt names: the best of the matched set, whatever was returned, every conflict.
-        window = min(n, max(limit * 8, 64))
-        listed = sorted((set(range(window)) | set(returned) | set(conflicting)) - left_out)
-        if digest_chars:
-            _open([i for i in listed if reasons[i] == "below_gate"])
-        withheld: List[WithheldEntry] = []
-        hit_receipts: List[Dict[str, Any]] = []
-        for i in listed:
-            ref, reason = refs[i], reasons[i]
-            hit: Dict[str, Any] = {
-                "ref": ref, "coverage_bp": coverage[i], "z_bp": z_bps[i], "kept": not reason, "reason": reason,
-                "contrasts_with": list(_meta(i).get("contrasts_with") or []),
-                "rank": i + 1, "updated_at": rows[i]["updated_at"],
-            }
-            if i in boost:
-                hit["recency_bp"] = int(round(10000 * boost[i]))
-            if reason == "conflict_unresolved":
-                withheld.append(WithheldEntry(ref=ref, reason=reason, sources=sorted(set(conflict_sources[ref]))))
-            elif reason == "below_gate":
-                digest: Optional[str] = None
-                if digest_chars and opened.get(i) is not None:
-                    digest = " ".join(opened[i][1].split())[:digest_chars]  # type: ignore[index]
-                    hit["digest"] = digest
-                withheld.append(WithheldEntry(
-                    ref=ref, reason=reason, coverage_bp=coverage[i], rank=i + 1, updated_at=rows[i]["updated_at"],
-                    digest=digest,
-                ))
-            elif reason:
-                withheld.append(WithheldEntry(ref=ref, reason=reason))
-            hit_receipts.append(hit)
-        if conflict_sources:
-            # A partner that did not match the query is withheld too: both sides of the pair stay out.
-            seen = {w.ref for w in withheld}
-            for ref, sources in conflict_sources.items():
-                if ref not in seen and ref not in position:
-                    withheld.append(WithheldEntry(ref=ref, reason="conflict_unresolved", sources=sorted(set(sources))))
+                    coverage_bp = 10000
+                z_bp: Optional[int] = (int(round(10000 * (scores[i] - mean) / std)) if std > 1e-9 else 0) if use_z else None
+                reason = ""
+                if refs[i] in conflict_sources:
+                    reason = "conflict_unresolved"
                     n_conflict += 1
+                    conflicting.append(i)
+                elif coverage_bp < min_coverage_bp or (z_bp is not None and z_bp > z_max_bp):
+                    reason = "below_gate"
+                    n_gate += 1
+                elif ttl_seconds:
+                    klass = _meta(i).get("origin_class") or origin_class_of(r["origin"] or "unknown")
+                    ttl = ttl_seconds.get(klass)
+                    if ttl is not None:
+                        last = _meta(i).get("last_verified_at") or r["updated_at"] or r["created_at"]
+                        if last is not None and now - float(last) > float(ttl):
+                            reason = "stale"
+                            n_stale += 1
+                coverage.append(coverage_bp)
+                z_bps.append(z_bp)
+                reasons.append(reason)
+                if not reason:
+                    passed.append(i)
 
-        n_matched = n - len(left_out)
-        receipt: Dict[str, Any] = {
-            "channel": channel,
-            "scope": scope or "*",
-            "n_store": n_store,
-            "n_matched": n_matched,
-            "n_returned": len(results),
-            "n_withheld_conflict": n_conflict,
-            "n_withheld_gate": n_gate,
-            "n_withheld_stale": n_stale,
-            "gate": {"min_coverage_bp": int(min_coverage_bp), "z_max_bp": int(z_max_bp)},
-            "recency": {
-                "prefer_recent": bool(prefer_recent), "boost_bp": int(recency_boost_bp),
-                "half_life_days": recency_half_life_days,
-            },
-            "hits": hit_receipts,
-        }
-        query_digest = hashlib.sha256(query.encode("utf-8")).hexdigest()[:12]
-        journal_meta = {
-            "channel": channel, "query_sha256_12": query_digest, "n_store": n_store, "n_matched": n_matched,
-            "n_returned": len(results), "n_withheld_conflict": n_conflict, "n_withheld_gate": n_gate,
-            "n_withheld_stale": n_stale,
-            # Which entries were read, for access statistics: integers and strings only in the ledger.
-            "returned": ",".join(refs[i] for i in returned[:ARGUS_RETURNED_REFS]),
-            "withheld": [w.ref for w in withheld],
-        }
-        # A read never writes: it takes no lock a writer holds and does not move the audit head that
-        # write-invalidated caches follow. The record goes to Argus and to an in-process log.
-        record = {**journal_meta, "scope": scope or "*", "actor": actor or "", "at": int(now)}
-        self._recent_recalls.append(record)
+            # Order of the hits that passed: BM25, or BM25 times a recency factor. Never who passed.
+            boost: Dict[int, float] = {}
+            order = passed
+            if prefer_recent:
+                for i in passed:
+                    at = rows[i]["updated_at"] or rows[i]["created_at"]
+                    age_days = max(0.0, (now - float(at)) / 86400.0) if at is not None else None
+                    boost[i] = 1.0 if age_days is None else (
+                        1.0 + (recency_boost_bp / 10000.0) * 2.0 ** (-age_days / float(recency_half_life_days))
+                    )
+                order = sorted(passed, key=lambda i: scores[i] * boost[i])  # stable: ties keep BM25 order
+
+            results: List[SearchResult] = []
+            returned: List[int] = []
+            left_out: set = set()  # passed the gate, could not be read
+            patterns: Optional[Tuple[Any, Any]] = None
+            taken = 0
+            while len(results) < limit and taken < len(order):
+                batch = order[taken:taken + (limit - len(results))]
+                taken += len(batch)
+                _open(batch)
+                for i in batch:
+                    got = opened[i]
+                    if got is None:
+                        left_out.add(i)
+                        continue
+                    full_row, content, snip = got
+                    if snip is None:
+                        if patterns is None:
+                            patterns = _snippet_patterns(fts_terms, word_forms=word_forms)
+                        snip = _snippet(content, patterns)
+                    rank = scores[i] * boost[i] if i in boost else scores[i]
+                    results.append(SearchResult(entity=self._entity(full_row, content), rank_score=rank, snippet=str(snip)))
+                    returned.append(i)
+
+            listed_cap = max(limit * 8, 64)
+            listed = sorted((set(range(min(n, listed_cap))) | set(returned) | set(conflicting)) - left_out)
+            if digest_chars:
+                _open([i for i in listed if reasons[i] == "below_gate"])
+
+            withheld: List[WithheldEntry] = []
+            hit_receipts: List[Dict[str, Any]] = []
+            for i in listed:
+                ref, reason = refs[i], reasons[i]
+                hit: Dict[str, Any] = {
+                    "ref": ref, "coverage_bp": coverage[i], "z_bp": z_bps[i], "kept": not reason, "reason": reason,
+                    "contrasts_with": list(_meta(i).get("contrasts_with") or []),
+                    "rank": i + 1, "updated_at": rows[i]["updated_at"],
+                }
+                if i in boost:
+                    hit["recency_bp"] = int(round(10000 * boost[i]))
+                if reason == "conflict_unresolved":
+                    withheld.append(WithheldEntry(ref=ref, reason=reason, sources=sorted(set(conflict_sources[ref]))))
+                elif reason == "below_gate":
+                    digest: Optional[str] = None
+                    if digest_chars and opened.get(i) is not None:
+                        digest = " ".join(opened[i][1].split())[:digest_chars]  # type: ignore[index]
+                        hit["digest"] = digest
+                    withheld.append(WithheldEntry(
+                        ref=ref, reason=reason, coverage_bp=coverage[i], rank=i + 1, updated_at=rows[i]["updated_at"],
+                        digest=digest,
+                    ))
+                elif reason:
+                    withheld.append(WithheldEntry(ref=ref, reason=reason))
+                hit_receipts.append(hit)
+            if conflict_sources:
+                # A partner that did not match the query is withheld too: both sides of the pair stay out.
+                seen = {w.ref for w in withheld}
+                for ref, sources in conflict_sources.items():
+                    if ref not in seen and ref not in position:
+                        withheld.append(WithheldEntry(ref=ref, reason="conflict_unresolved", sources=sorted(set(sources))))
+                        n_conflict += 1
+
+            n_matched = n - len(left_out)
+            receipt: Dict[str, Any] = {
+                "channel": channel,
+                "scope": effective_scope,
+                "n_store": n_store,
+                "n_matched": n_matched,
+                "n_returned": len(results),
+                "n_withheld_conflict": n_conflict,
+                "n_withheld_gate": n_gate,
+                "n_withheld_stale": n_stale,
+                "gate": {"min_coverage_bp": int(min_coverage_bp), "z_max_bp": int(z_max_bp)},
+                "recency": {
+                    "prefer_recent": bool(prefer_recent), "boost_bp": int(recency_boost_bp),
+                    "half_life_days": recency_half_life_days,
+                },
+                "hits": hit_receipts,
+            }
+            query_digest = hashlib.sha256(query.encode("utf-8")).hexdigest()[:12]
+            journal_meta = {
+                "channel": channel, "query_sha256_12": query_digest, "n_store": n_store, "n_matched": n_matched,
+                "n_returned": len(results), "n_withheld_conflict": n_conflict, "n_withheld_gate": n_gate,
+                "n_withheld_stale": n_stale,
+                # Which entries were read, for access statistics: integers and strings only in the ledger.
+                "returned": ",".join(refs[i] for i in returned[:ARGUS_RETURNED_REFS]),
+                "withheld": [w.ref for w in withheld],
+            }
+            # A read never writes: it takes no lock a writer holds and does not move the audit head that
+            # write-invalidated caches follow. The record goes to Argus and to an in-process log.
+            record = {**journal_meta, "scope": effective_scope, "actor": actor or "", "at": int(now)}
+            self._recent_recalls.append(record)
         # A recall is not a state change: its record is appended at once, whatever transaction is open.
-        _argus_append("kibisis.memory_recall", actor or "kibisis", {**journal_meta, "scope": scope or "*"})
+        _argus_append("kibisis.memory_recall", actor or "kibisis", {**journal_meta, "scope": effective_scope})
         return RecallResult(results=results, withheld=withheld, receipt=receipt)
 
     def recent_recalls(self, limit: int = 100) -> List[Dict[str, Any]]:
@@ -763,16 +791,23 @@ class SearchRecallMixin:
         Because it opens no entry, it checks no entry's integrity: an entry that fails its integrity check
         is left out of :meth:`search` but listed here, and :meth:`get` refuses it.
         """
-        _, rows = self._ranked_rows(
-            query, category, limit, scope, epistemic_state, as_of_valid_time, include_unverified, active_only,
-            match, _HIT_COLUMNS, snippets=False, word_forms=word_forms,
-        )
+        if limit <= 0:
+            return []
         bounded = _bounded(tenant_id, principal_id, authorized_lineage_roots)
-        return [
-            SearchHit(id=r["id"], category=r["category"], key=r["key"], scope=r["scope"], rank_score=float(score))
-            for r, score, _ in rows
-            if not bounded or _within_bounds(r, tenant_id, principal_id, authorized_lineage_roots)
-        ]
+        with self._op_lock:
+            fetch_limit = _EVERY_MATCH if bounded else limit
+            _, rows = self._ranked_rows(
+                query, category, fetch_limit, scope, epistemic_state, as_of_valid_time, include_unverified, active_only,
+                match, _HIT_COLUMNS, snippets=False, word_forms=word_forms,
+            )
+            hits: List[SearchHit] = []
+            for r, score, _ in rows:
+                if bounded and not _within_bounds(r, tenant_id, principal_id, authorized_lineage_roots):
+                    continue
+                hits.append(SearchHit(id=r["id"], category=r["category"], key=r["key"], scope=r["scope"], rank_score=float(score)))
+                if len(hits) >= limit:
+                    break
+            return hits
 
     def _ranked_rows(
         self,
@@ -788,6 +823,7 @@ class SearchRecallMixin:
         columns: str,
         snippets: bool,
         word_forms: bool = False,
+        epistemic_states: Optional[Sequence[str]] = None,
     ) -> Tuple[List[str], List[Tuple[Any, float, Optional[str]]]]:
         """Query words and ranked ``(row, score, snippet)`` rows for search, reading ``columns`` of each row."""
         if match not in ("all", "any"):
@@ -799,7 +835,8 @@ class SearchRecallMixin:
         # Normalize scope: None or empty string defaults to "default"
         target_scope = "default" if scope is None or scope == "" else scope
         filter_sql, filter_params = self._search_filters(
-            target_scope, category, epistemic_state, as_of_valid_time, include_unverified, active_only
+            target_scope, category, epistemic_state, as_of_valid_time, include_unverified, active_only,
+            epistemic_states=epistemic_states,
         )
         mode = self._search_mode()
         if mode == "index":
@@ -820,6 +857,7 @@ class SearchRecallMixin:
         as_of_valid_time: Optional[float],
         include_unverified: bool,
         active_only: bool,
+        epistemic_states: Optional[Sequence[str]] = None,
     ) -> Tuple[str, List[Any]]:
         """SQL conditions on entities ``e`` for a search's scope, category, epistemic state and valid time.
 
@@ -837,6 +875,14 @@ class SearchRecallMixin:
         if epistemic_state:
             clauses.append("e.epistemic_state = ?")
             params.append(epistemic_state)
+        elif epistemic_states is not None:
+            allowed = [str(s) for s in epistemic_states]
+            if not allowed:
+                clauses.append("1 = 0")
+            else:
+                placeholders = ", ".join("?" for _ in allowed)
+                clauses.append(f"e.epistemic_state IN ({placeholders})")
+                params.extend(allowed)
         else:
             # K-K: candidates are recallable and shown labeled by state; only revoked entries are withheld
             # unless asked for by state. ``include_unverified`` is kept for callers and is now implied.
