@@ -347,13 +347,13 @@ class TestClientInfoAndStdioHandshake(unittest.TestCase):
                 self.assertEqual(server.client_info["name"], "claude-codeevil")
                 self.assertEqual(len(server.client_info["version"]), 64)
 
-                health_text, is_err = _call(server, "kibisis_health", {})
+                is_err, health_text = _call(server, "kibisis_health", {})
                 self.assertFalse(is_err)
                 health = json.loads(health_text)
                 self.assertEqual(health["client"]["name"], "claude-codeevil")
 
                 # A refusal journals the connected client harness name in detail.
-                _, bad_err = _call(server, "kibisis_remember", {"category": "c", "key": "k", "content": "hi", "scope": "other"})
+                bad_err, _ = _call(server, "kibisis_remember", {"category": "c", "key": "k", "content": "hi", "scope": "other"})
                 self.assertTrue(bad_err)
             finally:
                 vault.close()
