@@ -37,7 +37,7 @@ dense = [
 
 [project.urls]
 Homepage = "https://telarch.ai/kibisis"
-Documentation = "https://docs.rs/kibisis"
+Documentation = "https://github.com/Perseus-Computing-LLC/kibisis#readme"
 Repository = "https://github.com/Perseus-Computing-LLC/kibisis"
 
 [project.scripts]
@@ -49,6 +49,7 @@ kibisis-keygen = "kibisis.keys:main"
 addopts = ["--import-mode=importlib"]
 pythonpath = ["src"]
 testpaths = ["tests"]
+python_files = ["test_*.py", "review1_*.py", "review2_*.py", "rv1110_*.py"]
 
 
 [tool.uv.sources]

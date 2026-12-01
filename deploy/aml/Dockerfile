@@ -5,8 +5,9 @@ FROM python:3.12-slim-bookworm
 ENV PIP_NO_CACHE_DIR=1 PIP_DISABLE_PIP_VERSION_CHECK=1 PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 
 WORKDIR /build
-COPY pyproject.toml README.md LICENSE ./
+COPY pyproject.toml README.md LICENSE Cargo.toml Cargo.lock ./
 COPY src ./src
+COPY bindings/python ./bindings/python
 RUN pip install . && rm -rf /build
 
 ARG KIBISIS_COMMIT=""

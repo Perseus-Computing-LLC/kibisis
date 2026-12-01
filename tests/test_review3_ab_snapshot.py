@@ -127,10 +127,11 @@ def test_control_r3ab3_seal_lifted_from_a_genuine_export_does_not_cover_added_to
     v.review_entity("decision", "d", verdict="verified", reviewer_id="alice", reviewer_origin="user")
     snap = v.export_snapshot()
     assert snap["trust_seal"]
+    exact = hashlib.sha256(b"liked").hexdigest()
     snap["tombstones"].append({
-        "category": "decision", "key": "liked", "value_sha256": hashlib.sha256(b"liked").hexdigest(),
+        "category": "decision", "key": "liked", "value_sha256": exact,
         "canonical_sha256": "", "scope": "default", "origin_class": "principal", "reason": "forged",
-        "sealed_digests": None,
+        "sealed_digests": v._seal_digests("default", "decision", "liked", exact, ""),
     })
     snap.pop("manifest_sha256")
     snap["manifest_sha256"] = _manifest(snap)
@@ -138,6 +139,24 @@ def test_control_r3ab3_seal_lifted_from_a_genuine_export_does_not_cover_added_to
     e = v.get("decision", "d")
     assert e.epistemic_state == "candidate" and "human_reviews" not in e.metadata
     assert [t["origin_class"] for t in v.list_tombstones()] == ["agent"]
+    v.close()
+
+
+def test_control_r3ab3_cleartext_only_tombstone_under_same_key_is_refused(tmp_path):
+    """A keyed vault refuses cleartext-only hmac-sha256 tombstones (missing sealed_digests) even when
+    digest_key_id matches."""
+    p = tmp_path / "v.sqlite"
+    v = SQLiteMemoryVault(str(p), passphrase=PASS, auto_gate=False)
+    snap = v.export_snapshot()
+    snap["tombstones"] = [{
+        "category": "decision", "key": "liked", "value_sha256": hashlib.sha256(b"liked").hexdigest(),
+        "canonical_sha256": "", "scope": "default", "origin_class": "principal", "reason": "unsealed",
+        "sealed_digests": None,
+    }]
+    snap.pop("manifest_sha256")
+    snap["manifest_sha256"] = _manifest(snap)
+    assert v.import_snapshot(snap, origin="model") == 0
+    assert v.list_tombstones() == []
     v.close()
 
 
@@ -149,10 +168,11 @@ def test_control_r3ab3_entities_only_seal_keeps_trust_facts_but_caps_tombstones(
     v.remember("decision", "d", "agent fact", origin="model")
     v.review_entity("decision", "d", verdict="verified", reviewer_id="alice", reviewer_origin="user")
     snap = v.export_snapshot()
+    exact = hashlib.sha256(b"liked").hexdigest()
     snap["tombstones"] = [{
-        "category": "decision", "key": "liked", "value_sha256": hashlib.sha256(b"liked").hexdigest(),
+        "category": "decision", "key": "liked", "value_sha256": exact,
         "canonical_sha256": "", "scope": "default", "origin_class": "principal", "reason": "old export",
-        "sealed_digests": None,
+        "sealed_digests": v._seal_digests("default", "decision", "liked", exact, ""),
     }]
     legacy_plain = v._entities_digest(snap["entities"]).encode("ascii")
     from kibisis._vault_snapshot import _TRUST_SEAL_AAD

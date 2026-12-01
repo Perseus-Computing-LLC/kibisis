@@ -201,5 +201,134 @@ class CLITest(unittest.TestCase):
             self.assertEqual(cli_main(["mcp-http-serve", "--members", str(path), "--db", str(Path(tmp) / "v.db")]), 2)
 
 
+class HardeningTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.vault = SQLiteMemoryVault(str(Path(self.tmp.name) / "team.db"), passphrase="hardening-test-vault-key")
+        self.token = "tok-hardening-secret"
+        self.config = HTTPConfig(
+            members={token_digest(self.token): "mark"},
+            scope="team",
+            max_batch_size=3,
+            max_inflight=1,
+        )
+        self.service = SharedVaultService(self.vault, self.config)
+        self.httpd = SharedVaultHTTPServer(("127.0.0.1", 0), self.service)
+        self.port = self.httpd.server_address[1]
+        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        self.thread.start()
+
+    def tearDown(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        self.thread.join(timeout=5)
+        self.vault.close()
+        self.tmp.cleanup()
+
+    def _req(self, method, path, *, token=None, body=None, raw_body=None):
+        headers = {}
+        if token is not None:
+            headers["Authorization"] = f"Bearer {token}"
+        if raw_body is not None:
+            payload = raw_body
+            headers["Content-Type"] = "application/json"
+        elif body is not None:
+            payload = json.dumps(body).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+        else:
+            payload = None
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        try:
+            conn.request(method, path, body=payload, headers=headers)
+            resp = conn.getresponse()
+            raw = resp.read()
+            parsed = json.loads(raw.decode("utf-8")) if raw else None
+            hdrs = {k.lower(): v for k, v in resp.getheaders()}
+            return resp.status, parsed, hdrs
+        finally:
+            conn.close()
+
+    def test_batch_size_cap_rejects_oversized_batch(self):
+        batch = [{"jsonrpc": "2.0", "id": i, "method": "ping"} for i in range(4)]
+        status, body, _ = self._req("POST", "/mcp", token=self.token, body=batch)
+        self.assertEqual(status, 400)
+        self.assertEqual(body["error"]["code"], -32600)
+        self.assertIn("Batch size", body["error"]["message"])
+
+        ok_batch = [{"jsonrpc": "2.0", "id": i, "method": "ping"} for i in range(3)]
+        status, body, _ = self._req("POST", "/mcp", token=self.token, body=ok_batch)
+        self.assertEqual(status, 200)
+        self.assertEqual(len(body), 3)
+
+    def test_max_inflight_returns_503_when_saturated(self):
+        # Hold the single inflight permit to verify backpressure returns 503 cleanly.
+        self.assertTrue(self.service.inflight.acquire(blocking=False))
+        try:
+            status, body, headers = self._req(
+                "POST", "/mcp", token=self.token, body={"jsonrpc": "2.0", "id": 1, "method": "ping"}
+            )
+            self.assertEqual(status, 503)
+            self.assertEqual(body["error"], "server busy")
+            self.assertEqual(headers.get("retry-after"), "1")
+        finally:
+            self.service.inflight.release()
+
+    def test_stateless_http_isolates_client_info_across_requests(self):
+        status, _, _ = self._req(
+            "POST",
+            "/mcp",
+            token=self.token,
+            body={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {"protocolVersion": "2024-11-05", "clientInfo": {"name": "harness-a", "version": "1.0"}},
+            },
+        )
+        self.assertEqual(status, 200)
+        status, body, _ = self._req(
+            "POST",
+            "/mcp",
+            token=self.token,
+            body={"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "kibisis_health", "arguments": {}}},
+        )
+        self.assertEqual(status, 200)
+        health = json.loads(body["result"]["content"][0]["text"])
+        self.assertNotIn("client", health)
+        self.assertIsNone(self.service.servers["mark"].client_info)
+
+    def test_rejects_nan_deep_nesting_and_transfer_encoding(self):
+        status, body, _ = self._req(
+            "POST", "/mcp", token=self.token,
+            raw_body=b'{"jsonrpc":"2.0","id":1,"method":"ping","params":{"x":NaN}}',
+        )
+        self.assertEqual(status, 400)
+        self.assertEqual(body["error"]["code"], -32700)
+
+        status, body, _ = self._req(
+            "POST", "/mcp", token=self.token,
+            raw_body=(b"[" * 2000) + (b"]" * 2000),
+        )
+        self.assertEqual(status, 400)
+        self.assertEqual(body["error"]["code"], -32700)
+
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        try:
+            conn.request(
+                "POST",
+                "/mcp",
+                body=b'{"jsonrpc":"2.0","id":1,"method":"ping"}',
+                headers={
+                    "Authorization": f"Bearer {self.token}",
+                    "Transfer-Encoding": "chunked",
+                    "Content-Type": "application/json",
+                },
+            )
+            resp = conn.getresponse()
+            self.assertEqual(resp.status, 411)
+        finally:
+            conn.close()
+
+
 if __name__ == "__main__":
     unittest.main()

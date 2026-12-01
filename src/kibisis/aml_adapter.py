@@ -248,11 +248,36 @@ def _parse_float(text: str) -> float:
     return number
 
 
+def _check_json_depth(text: str, max_depth: int = 128) -> None:
+    depth = 0
+    in_string = False
+    escaped = False
+    for ch in text:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+        else:
+            if ch == '"':
+                in_string = True
+            elif ch in "{[":
+                depth += 1
+                if depth > max_depth:
+                    raise ValueError("JSON nesting too deep")
+            elif ch in "}]":
+                depth = max(0, depth - 1)
+
+
 def parse_json_body(raw: bytes) -> Any:
     """Decode a request body: strict UTF-8, standard JSON only (no NaN/Infinity, no overflowing
     floats), and no lone surrogates anywhere in it. Raises :class:`ContractError` 400 otherwise."""
     try:
-        body = json.loads(raw.decode("utf-8"), parse_constant=_reject_constant, parse_float=_parse_float)
+        text = raw.decode("utf-8")
+        _check_json_depth(text)
+        body = json.loads(text, parse_constant=_reject_constant, parse_float=_parse_float)
     except (UnicodeDecodeError, ValueError, RecursionError):  # JSONDecodeError is a ValueError; deep nesting recurses
         raise ContractError(400, "body is not valid UTF-8 JSON") from None
     if _has_lone_surrogate(body):
@@ -511,6 +536,13 @@ class AMLService:
         if self._dense is not None:
             self._dense.close()
 
+    def purge_idle(self, max_idle_s: float, now: Optional[float] = None) -> int:
+        """Delete idle vaults and prune idle dense cache entries."""
+        removed = self.pool.purge_idle(max_idle_s, now=now)
+        if self._dense is not None:
+            self._dense.purge_idle(max_idle_s, now=now)
+        return removed
+
     @staticmethod
     def _read_add(body: Dict[str, Any]) -> Tuple[str, str, str, List[Tuple[int, str, str, Optional[int]]]]:
         """The Add request's fields, checked against the contract (422 for anything off it)."""
@@ -548,7 +580,8 @@ class AMLService:
                           epistemic_state="candidate", origin="import",
                           metadata={"messages": len(rows), "payload": payload_digest}))
         with self.pool.use(user_id, create=True) as vault:
-            assert vault is not None  # create=True always yields a vault
+            if vault is None:
+                raise RuntimeError("VaultPool.use(create=True) returned None")
             # One transaction from the marker check to the write: the request lands whole or not at
             # all, and a request under the same id from another connection lands before the check
             # (this one is then a retry or a 409) or after the write, never in between.
@@ -634,17 +667,36 @@ class AMLService:
                         bm25_anchors[rid] = hit.entity
                         bm25_lines[rid] = {}
                     bm25_lines[rid][n] = hit.entity
-                by_rid = {}
-                for entity in vault.list_entities(category=MESSAGE_CATEGORY, scope=SCOPE, include_unverified=True):
-                    meta = entity.metadata or {}
-                    rid, n = meta.get("r"), meta.get("i")
-                    if isinstance(rid, str) and not isinstance(n, bool) and isinstance(n, int) and n >= 0:
-                        by_rid.setdefault(rid, {})[n] = entity
-                if not by_rid:
+                with vault._op_lock:
+                    cur = vault._conn.cursor()
+                    cur.execute(
+                        "SELECT COUNT(*), COALESCE(MAX(updated_at), 0.0), COALESCE(MAX(version), 0) "
+                        "FROM entities WHERE scope = ? AND category = ? AND archived = 0",
+                        (SCOPE, MESSAGE_CATEGORY),
+                    )
+                    row_stat = cur.fetchone()
+                    msg_count = int(row_stat[0]) if row_stat is not None else 0
+                    max_updated = float(row_stat[1]) if row_stat is not None else 0.0
+                    max_version = int(row_stat[2]) if row_stat is not None else 0
+                    cur.execute("SELECT COALESCE(MAX(sequence), 0) FROM audit_journal")
+                    seq_row = cur.fetchone()
+                    audit_seq = int(seq_row[0]) if seq_row is not None else 0
+                if msg_count == 0:
                     return {"data": []}
+                cache_token = (msg_count, max_updated, max_version, audit_seq)
+                dense_hits = self._dense.score_chunks_cached(user_id, text, cache_token)
+                if dense_hits is None:
+                    by_rid = {}
+                    for entity in vault.list_entities(category=MESSAGE_CATEGORY, scope=SCOPE, include_unverified=True):
+                        meta = entity.metadata or {}
+                        rid, n = meta.get("r"), meta.get("i")
+                        if isinstance(rid, str) and not isinstance(n, bool) and isinstance(n, int) and n >= 0:
+                            by_rid.setdefault(rid, {})[n] = entity
+                    if not by_rid:
+                        return {"data": []}
+                    dense_hits = self._dense.score_chunks(user_id, text, by_rid, cache_token=cache_token)
                 markers = vault.list_entities(category=REQUEST_CATEGORY, scope=SCOPE, include_unverified=True)
                 order: Dict[str, Tuple[Any, str]] = {m.key: (m.created_at, m.key) for m in markers}
-                dense_hits = self._dense.score_chunks(user_id, text, by_rid)
                 fused = fuse_chunks(
                     bm25_scores,
                     {r: s for r, (s, _) in dense_hits.items()},
@@ -653,16 +705,31 @@ class AMLService:
                     weight=self.config.dense_weight,
                 )
                 for rid, fused_score in fused[:top_k]:
-                    chunk_lines = by_rid.get(rid)
-                    if not chunk_lines:
-                        continue
                     lines_map: Dict[int, Any] = dict(bm25_lines.get(rid, {}))
                     dense_entry = dense_hits.get(rid)
-                    if dense_entry is not None and dense_entry[1] in chunk_lines:
-                        lines_map.setdefault(dense_entry[1], chunk_lines[dense_entry[1]])
+                    chunk_lines = by_rid.get(rid) if by_rid is not None else None
+                    if dense_entry is not None:
+                        best_idx = dense_entry[1]
+                        if best_idx not in lines_map:
+                            ent = (
+                                chunk_lines.get(best_idx)
+                                if chunk_lines is not None
+                                else vault.get(MESSAGE_CATEGORY, f"{rid}:{best_idx:05d}", scope=SCOPE)
+                            )
+                            if ent is not None:
+                                lines_map[best_idx] = ent
+                    if not lines_map and chunk_lines:
+                        first_idx = min(chunk_lines)
+                        lines_map[first_idx] = chunk_lines[first_idx]
+                    if not lines_map:
+                        continue
                     anchor = bm25_anchors.get(rid)
                     if anchor is None:
-                        anchor = chunk_lines[dense_entry[1]] if (dense_entry is not None and dense_entry[1] in chunk_lines) else chunk_lines[min(chunk_lines)]
+                        anchor = (
+                            lines_map[dense_entry[1]]
+                            if (dense_entry is not None and dense_entry[1] in lines_map)
+                            else lines_map[min(lines_map)]
+                        )
                     groups[rid] = {"anchor": anchor, "score": fused_score, "lines": lines_map}
             for rid, group in groups.items():
                 lines = group["lines"]
@@ -1097,7 +1164,7 @@ def run_server(config: AMLConfig, host: str = "127.0.0.1", port: int = 8080,
 
     def _purge() -> None:
         try:
-            removed = server.service.pool.purge_idle(config.retention_days * 86400)
+            removed = server.service.purge_idle(config.retention_days * 86400)
         except Exception as exc:  # the sweep must outlive any one surprise; per-file errors are logged inside
             LOG.error("retention sweep failed: %s", type(exc).__name__)
             return

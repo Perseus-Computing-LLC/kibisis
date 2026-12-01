@@ -200,13 +200,26 @@ impl PyFileLeaseCoordinator {
 /// JSON text, or None) and `format`.
 fn audit_event_from_py(row: &Bound<'_, PyAny>) -> PyResult<AuditEvent> {
     let get = |name: &str| row.get_item(name);
-    let timestamp = get("timestamp")?.extract::<f64>()?;
-    if !(timestamp.is_finite() && timestamp >= 0.0 && timestamp.fract() == 0.0) {
-        return Err(PyValueError::new_err(format!(
-            "timestamp {timestamp} is not a whole number of seconds; the crate's journal rows keep \
-             seconds as u64, so a row with a fractional timestamp cannot be verified natively"
-        )));
+    let ts_obj = get("timestamp")?;
+    if ts_obj.is_instance_of::<pyo3::types::PyBool>() {
+        return Err(PyValueError::new_err(
+            "timestamp must be a non-negative whole number of seconds, not bool",
+        ));
     }
+    let timestamp: u64 = if let Ok(ts_int) = ts_obj.extract::<u64>() {
+        ts_int
+    } else {
+        let ts_f = ts_obj.extract::<f64>()?;
+        // 2^64 is the first f64 >= u64::MAX + 1; casting it with `as u64` would saturate silently.
+        const TWO_POW_64: f64 = 18446744073709551616.0;
+        if !(ts_f.is_finite() && (0.0..TWO_POW_64).contains(&ts_f) && ts_f.fract() == 0.0) {
+            return Err(PyValueError::new_err(format!(
+                "timestamp {ts_f} is not a whole number of seconds in u64 range; the crate's \
+                 journal rows keep seconds as u64, so this row cannot be verified natively"
+            )));
+        }
+        ts_f as u64
+    };
     let opt_str = |name: &str| -> PyResult<Option<String>> {
         let v = get(name)?;
         if v.is_none() {
@@ -217,7 +230,7 @@ fn audit_event_from_py(row: &Bound<'_, PyAny>) -> PyResult<AuditEvent> {
     };
     Ok(AuditEvent {
         sequence: get("sequence")?.extract()?,
-        timestamp: timestamp as u64,
+        timestamp,
         action: get("action")?.extract()?,
         category: get("category")?.extract()?,
         key: get("key")?.extract()?,

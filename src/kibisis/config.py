@@ -3,7 +3,8 @@
 Environment variables:
 
 - ``KIBISIS_DB_PATH``: vault file. Default: a per-user data directory (see :func:`default_data_dir`).
-- ``KIBISIS_SCOPE``: the one scope a server or command works in. Default: ``default``.
+- ``KIBISIS_SCOPE``: the one scope a server or command works in. Default: the git checkout's project scope
+  (``project:<name>-<hash>``), or ``default`` outside a git repository.
 - ``KIBISIS_PASSPHRASE_FILE`` or ``KIBISIS_PASSPHRASE``: the key. Required unless
   ``KIBISIS_ALLOW_PLAINTEXT=1`` is set on purpose.
 """
@@ -77,7 +78,7 @@ def default_db_path(env: Optional[Mapping[str, str]] = None, platform: Optional[
     env = os.environ if env is None else env
     explicit = env.get(ENV_DB_PATH)
     if explicit:
-        return explicit
+        return os.path.expanduser(explicit)
     return str(default_data_dir(env, platform) / "vault.sqlite")
 
 
@@ -215,8 +216,9 @@ def open_vault(
     quorum = parse_verification_quorum(named) if named is not None and named.strip() else None
     if not passphrase and not allow_plaintext:
         raise ConfigError(
-            "No key: set KIBISIS_PASSPHRASE_FILE to a key file (create one with `python -m kibisis.keys PATH`) "
-            "or set KIBISIS_PASSPHRASE. To store memory unencrypted on purpose, set KIBISIS_ALLOW_PLAINTEXT=1."
+            "No key: set KIBISIS_PASSPHRASE_FILE to a key file (create one with `kibisis-keygen PATH` or "
+            "`python -m kibisis.keys PATH`) or set KIBISIS_PASSPHRASE. To store memory unencrypted on purpose, "
+            "set KIBISIS_ALLOW_PLAINTEXT=1."
         )
     if read_only:
         if path == ":memory:" or not os.path.isfile(path):

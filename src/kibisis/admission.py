@@ -68,25 +68,21 @@ class MemoryAdmissionGate:
         re.compile(r"\b(moved to|relocated to|switched to|transferred to)\b", re.IGNORECASE),
     ]
 
-    def __init__(self, strict_mode: bool = False) -> None:
-        self.strict_mode = strict_mode
-
     def evaluate(
         self,
         content: str,
         category: str = "general",
-        context: Optional[Dict[str, Any]] = None,
     ) -> AdmissionDecision:
         """Evaluate a candidate memory before it is written to durable storage.
 
         Args:
             content: The statement or payload to be stored.
-            category: Namespace or category of memory (e.g. 'profile', 'fact').
-            context: Optional contextual parameters (e.g. prior turns, speaker ID).
+            category: Namespace or category of memory (accepted for caller compatibility).
 
         Returns:
             AdmissionDecision indicating ADMIT, SPECULATION, CORRECTION, TRANSIENT, or REJECT.
         """
+        del category
         text = content.strip()
         if not text:
             return AdmissionDecision(
@@ -104,6 +100,18 @@ class MemoryAdmissionGate:
                     provenance="transient",
                 )
 
+        # Check for speculative intent before corrections so tentative statements
+        # like "I might move to Seattle" are never routed as confirmed corrections.
+        for pat in self.SPECULATION_PATTERNS:
+            if pat.search(text):
+                return AdmissionDecision(
+                    disposition=FactDisposition.SPECULATION,
+                    reason=f"Matched speculation pattern: {pat.pattern}",
+                    cleaned_fact=text,
+                    provenance="speculative",
+                    metadata={"unresolved_speculation": True},
+                )
+
         # Check for explicit correction markers
         for pat in self.CORRECTION_PATTERNS:
             if pat.search(text):
@@ -113,17 +121,6 @@ class MemoryAdmissionGate:
                     cleaned_fact=text,
                     provenance="correction",
                     metadata={"is_correction": True},
-                )
-
-        # Check for speculative intent
-        for pat in self.SPECULATION_PATTERNS:
-            if pat.search(text):
-                return AdmissionDecision(
-                    disposition=FactDisposition.SPECULATION,
-                    reason=f"Matched speculation pattern: {pat.pattern}",
-                    cleaned_fact=text,
-                    provenance="speculative",
-                    metadata={"unresolved_speculation": True},
                 )
 
         # Admitted as established fact

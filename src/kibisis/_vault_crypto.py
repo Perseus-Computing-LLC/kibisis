@@ -538,11 +538,12 @@ class EntryIntegrityMixin:
 
     def _note_integrity_failure(self, r: Any, exc: BaseException) -> None:
         """Record a row that a read refused (see :attr:`integrity_failures`)."""
-        failures = self.integrity_failures
-        failures["count"] += 1
-        recent = failures["recent"]
-        recent.append((r["category"], r["key"]))
-        del recent[:-10]
+        with self._op_lock:
+            failures = self.integrity_failures
+            failures["count"] += 1
+            recent = failures["recent"]
+            recent.append((r["category"], r["key"]))
+            del recent[:-10]
         logger.warning(
             "%s: entry '%s:%s' [scope=%s] left out of the results: %s",
             self.db_path, r["category"], r["key"], r["scope"], exc,
@@ -554,7 +555,8 @@ class EntryIntegrityMixin:
             return r["content"]
         envelope = EncryptedEnvelope.model_validate_json(r["encrypted_envelope_json"] or "")
         aad = entry_aad(r["scope"], r["category"], r["key"]) if envelope.binding == ENTRY_BINDING else None
-        assert self.crypto_provider is not None and self.passphrase
+        if self.crypto_provider is None or not self.passphrase:
+            raise EncryptionRequiredError("Opening a sealed entry needs a crypto provider and a passphrase.")
         return self.crypto_provider.decrypt(envelope, self.passphrase, aad=aad).decode("utf-8")
 
     def _digests(self, value: str) -> Tuple[str, str]:
@@ -1114,7 +1116,8 @@ class EntryIntegrityMixin:
             "journal_events_rekeyed": 0,
         }
         digest_key = self._digest_key
-        assert digest_key is not None
+        if digest_key is None:
+            raise EncryptionRequiredError("Integrity upgrade requires a derived vault digest key.")
         trust_unsigned = self._sqlcipher_active and not self._converted_to_sqlcipher
         with self._write_tx() as cursor:
             if self._integrity_format_record() >= 2:
@@ -1305,12 +1308,6 @@ class EntryIntegrityMixin:
                 self._write_audit_head(cursor, int(events[-1]["sequence"]), prev_hash)
             if not was_keyed:
                 self._drop_keyless_policy_records(cursor)
-            if not chain_was_valid:
-                logger.warning(
-                    "%s: the audit journal did not verify before the integrity upgrade; the upgrade's "
-                    "migrate event records this and the old chain head",
-                    self.db_path,
-                )
             self._record_audit_event(
                 cursor=cursor,
                 action="migrate",
@@ -1387,6 +1384,7 @@ class EntryIntegrityMixin:
             sql += " AND scope = ?"
             params.append(scope)
         adopted = 0
+        had_plaintext = False
         with self._write_tx() as cursor:
             for r in cursor.execute(sql, params).fetchall():
                 try:
@@ -1394,12 +1392,21 @@ class EntryIntegrityMixin:
                 except Exception:
                     continue  # does not decrypt under this passphrase: nothing to adopt
                 signature, entity_id = r["tenant_sig"], f"{r['category']}:{r['key']}"
-                if signature and not any(
-                    verify_tenant_payload(k, r["scope"], entity_id, content, signature)
-                    for k in (keyless_key, self._legacy_signing_key)
+                has_legacy_passphrase_sig = bool(
+                    signature and verify_tenant_payload(self._legacy_signing_key, r["scope"], entity_id, content, signature)
+                )
+                if signature and not (
+                    has_legacy_passphrase_sig
+                    or verify_tenant_payload(keyless_key, r["scope"], entity_id, content, signature)
                 ):
                     continue
-                self._write_sealed(cursor, r, content, encrypt=r["is_encrypted"] == 1)
+                if r["is_encrypted"] != 1:
+                    had_plaintext = True
+                self._write_sealed(
+                    cursor, r, content, encrypt=r["is_encrypted"] == 1 or self.crypto_provider is not None
+                )
+                if not has_legacy_passphrase_sig:
+                    self._demote_adopted_row(cursor, r["id"])
                 self._record_audit_event(
                     cursor=cursor,
                     action="adopt",
@@ -1411,4 +1418,8 @@ class EntryIntegrityMixin:
                     metadata={"reason": "unsigned entry accepted by a person"},
                 )
                 adopted += 1
+            if had_plaintext and self.db_path != ":memory:":
+                self._owe_scrub(cursor)
+        if had_plaintext and self.db_path != ":memory:":
+            self.scrub()
         return adopted

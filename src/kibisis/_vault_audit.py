@@ -33,14 +33,14 @@ logger = logging.getLogger("kibisis.vault")
 JOURNAL_FORMAT = 3
 
 
-DEFAULT_ARGUS_LEDGER_PATH = "/opt/data/runtime/argus/audit.jsonl"
+DEFAULT_ARGUS_LEDGER_PATH: Optional[str] = None
 
 
 def _argus_ledger_path() -> Optional[str]:
-    """Argus ledger that state transitions are mirrored to; ARGUS_LEDGER_PATH="" turns it off."""
+    """Argus ledger that state transitions are mirrored to; disabled unless ARGUS_LEDGER_PATH is set."""
     if "ARGUS_LEDGER_PATH" in os.environ:
         return os.environ["ARGUS_LEDGER_PATH"] or None
-    return DEFAULT_ARGUS_LEDGER_PATH if os.path.exists(DEFAULT_ARGUS_LEDGER_PATH) else None
+    return DEFAULT_ARGUS_LEDGER_PATH if (DEFAULT_ARGUS_LEDGER_PATH and os.path.exists(DEFAULT_ARGUS_LEDGER_PATH)) else None
 
 
 def _argus_append(event_type: str, actor: str, payload: Dict[str, Any], *, vault: Any = None) -> None:
@@ -67,7 +67,7 @@ def _argus_write(event_type: str, actor: str, payload: Dict[str, Any]) -> None:
         from argus_ledger import AppendOnlyLedger  # optional dependency
         AppendOnlyLedger(path).append(event_type=event_type, actor=actor, payload=payload)
     except Exception as exc:  # pragma: no cover - best effort mirror
-        logger.debug("argus mirror skipped (%s): %s", event_type, exc)
+        logger.warning("argus mirror failed (%s) for %s: %s", event_type, path, exc)
 
 
 def _event_hash(
@@ -214,6 +214,18 @@ class AuditJournalMixin:
     def _defer_argus(self, event_type: str, actor: str, payload: Dict[str, Any]) -> bool:
         """Queue an Argus record while a transaction is open on this vault's connection; False when
         none is open (the caller appends at once)."""
+        lock = getattr(self, "_op_lock", None)
+        if lock is not None:
+            with lock:
+                conn = getattr(self, "_conn", None)
+                try:
+                    in_tx = bool(conn is not None and conn.in_transaction)
+                except Exception:  # a closed connection
+                    in_tx = False
+                if not in_tx:
+                    return False
+                self._argus_queue().append((event_type, actor, dict(payload)))
+                return True
         conn = getattr(self, "_conn", None)
         try:
             in_tx = bool(conn is not None and conn.in_transaction)
@@ -226,13 +238,25 @@ class AuditJournalMixin:
 
     def _drop_argus(self, mark: int = 0) -> None:
         """Forget the Argus records queued since ``mark``: their transaction (or savepoint) rolled back."""
+        lock = getattr(self, "_op_lock", None)
+        if lock is not None:
+            with lock:
+                del self._argus_queue()[mark:]
+            return
         del self._argus_queue()[mark:]
 
     def _flush_argus(self) -> None:
         """Append the queued Argus records; runs once the transaction that queued them has committed."""
-        queue = self._argus_queue()
-        pending = list(queue)
-        queue.clear()
+        lock = getattr(self, "_op_lock", None)
+        if lock is not None:
+            with lock:
+                queue = self._argus_queue()
+                pending = list(queue)
+                queue.clear()
+        else:
+            queue = self._argus_queue()
+            pending = list(queue)
+            queue.clear()
         for event_type, actor, payload in pending:
             _argus_write(event_type, actor, payload)
 
@@ -442,62 +466,76 @@ class AuditJournalMixin:
     def verify_audit_chain(self, scope: Optional[str] = None) -> bool:
         """Verify the append-only mutation journal: every link, every row's hash, and the signed head.
 
-        Rows are read in pages, so a journal of any size verifies. Each row is recomputed under the
-        layout it was written with (``format``), as long as that format is not below the vault's
-        journal format floor: a keyed vault pins the floor in ``vault_meta`` (under the meta MAC) when it
-        is upgraded, at the lowest format its journal then held (3 for a vault that never had legacy
-        rows), so a row cannot be rewritten under the keyless legacy layout and pass. A keyed vault
-        whose journal has ever held a row (``journal_anchored``) must have a signed head that names the
-        last row, even when no rows are left: cutting the tail, the head, or the whole journal fails.
-        A vault without a passphrase keeps the older rule (a head is needed once a format 3 row exists).
-        :attr:`last_chain_error` says what failed.
+        Note: the audit journal is a single vault-wide chain, so ``scope`` is deprecated and ignored
+        (retained only for caller backwards compatibility).
+
+        Rows and the head are read inside a single ``BEGIN DEFERRED`` read snapshot transaction, so
+        a journal of any size verifies consistently even under concurrent writes. Each row is
+        recomputed under the layout it was written with (``format``), as long as that format is not
+        below the vault's journal format floor: a keyed vault pins the floor in ``vault_meta``
+        (under the meta MAC) when it is upgraded, at the lowest format its journal then held (3 for
+        a vault that never had legacy rows), so a row cannot be rewritten under the keyless legacy
+        layout and pass. A keyed vault whose journal has ever held a row (``journal_anchored``) must
+        have a signed head that names the last row, even when no rows are left: cutting the tail,
+        the head, or the whole journal fails. A vault without a passphrase keeps the older rule (a
+        head is needed once a format 3 row exists). :attr:`last_chain_error` says what failed.
         """
-        verifier = self._chain_verifier()
-        after = 0
-        page = 10_000
-        while True:
-            rows = self._conn.execute(
-                "SELECT sequence, timestamp, action, category, key, scope, value_sha256, prev_hash, event_hash, "
-                "author_id, metadata_json, format FROM audit_journal WHERE sequence > ? ORDER BY sequence ASC LIMIT ?",
-                (after, page),
-            ).fetchall()
-            for r in rows:
-                try:
-                    metadata = json.loads(r["metadata_json"])
-                    if not isinstance(metadata, dict):
-                        raise ValueError("metadata is not a JSON object")
-                except (TypeError, ValueError) as exc:
-                    # A row whose metadata is not JSON cannot be hashed; that is a failed verification,
-                    # not an exception for the caller to sort out.
-                    self.last_chain_error = f"row {r['sequence']} has unreadable metadata_json ({exc})"
-                    return False
-                ev = AuditEvent(
-                    sequence=r["sequence"], timestamp=r["timestamp"], action=r["action"], category=r["category"],
-                    key=r["key"], scope=r["scope"], value_sha256=r["value_sha256"], prev_hash=r["prev_hash"],
-                    event_hash=r["event_hash"], author_id=r["author_id"], metadata=metadata,
-                    format=r["format"],
-                )
-                if not verifier.feed(ev):
-                    self.last_chain_error = verifier.error
-                    return False
-                after = ev.sequence
-            if len(rows) < page:
-                break
-        head = self._conn.execute("SELECT sequence, event_hash, mac FROM audit_head WHERE id = 1").fetchone()
-        ok = verifier.finish(None if head is None else dict(head))
-        self.last_chain_error = verifier.error
-        if ok:
-            # R7-4: the journal must reach the high-water mark the meta MAC binds, so a journal and head
-            # put back from before it, or emptied and restarted, fail even though they are self-consistent.
-            high_water = self._journal_high_water()
-            reached = verifier.last_sequence or 0
-            if high_water is not None and reached < high_water:
-                self.last_chain_error = (
-                    f"the journal ends at sequence {reached}, below the signed high-water mark {high_water}: "
-                    "rows were removed"
-                )
-                return False
-        return ok
+        del scope
+        with self._op_lock:
+            started_tx = False
+            if not self._conn.in_transaction:
+                self._conn.execute("BEGIN DEFERRED")
+                started_tx = True
+            try:
+                verifier = self._chain_verifier()
+                after = 0
+                page = 10_000
+                while True:
+                    rows = self._conn.execute(
+                        "SELECT sequence, timestamp, action, category, key, scope, value_sha256, prev_hash, event_hash, "
+                        "author_id, metadata_json, format FROM audit_journal WHERE sequence > ? ORDER BY sequence ASC LIMIT ?",
+                        (after, page),
+                    ).fetchall()
+                    for r in rows:
+                        try:
+                            metadata = json.loads(r["metadata_json"])
+                            if not isinstance(metadata, dict):
+                                raise ValueError("metadata is not a JSON object")
+                        except (TypeError, ValueError) as exc:
+                            # A row whose metadata is not JSON cannot be hashed; that is a failed verification,
+                            # not an exception for the caller to sort out.
+                            self.last_chain_error = f"row {r['sequence']} has unreadable metadata_json ({exc})"
+                            return False
+                        ev = AuditEvent(
+                            sequence=r["sequence"], timestamp=r["timestamp"], action=r["action"], category=r["category"],
+                            key=r["key"], scope=r["scope"], value_sha256=r["value_sha256"], prev_hash=r["prev_hash"],
+                            event_hash=r["event_hash"], author_id=r["author_id"], metadata=metadata,
+                            format=r["format"],
+                        )
+                        if not verifier.feed(ev):
+                            self.last_chain_error = verifier.error
+                            return False
+                        after = ev.sequence
+                    if len(rows) < page:
+                        break
+                head = self._conn.execute("SELECT sequence, event_hash, mac FROM audit_head WHERE id = 1").fetchone()
+                ok = verifier.finish(None if head is None else dict(head))
+                self.last_chain_error = verifier.error
+                if ok:
+                    # R7-4: the journal must reach the high-water mark the meta MAC binds, so a journal and head
+                    # put back from before it, or emptied and restarted, fail even though they are self-consistent.
+                    high_water = self._journal_high_water()
+                    reached = verifier.last_sequence or 0
+                    if high_water is not None and reached < high_water:
+                        self.last_chain_error = (
+                            f"the journal ends at sequence {reached}, below the signed high-water mark {high_water}: "
+                            "rows were removed"
+                        )
+                        return False
+                return ok
+            finally:
+                if started_tx and self._conn.in_transaction:
+                    self._conn.rollback()
 
     def _chain_verifier(self) -> ChainVerifier:
         """A verifier set up with this vault's floor and anchoring (see :meth:`verify_audit_chain`).

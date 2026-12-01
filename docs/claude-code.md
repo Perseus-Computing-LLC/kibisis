@@ -13,7 +13,7 @@ Give Claude Code (or Codex, OpenCode, or any stdio MCP client) local, encrypted,
 
 ## Step 1: Generate a local vault key (once)
 
-Using `uvx` (no permanent virtualenv needed) or a local `pip install kibisis==0.1.0a18`:
+Using `uvx` (no permanent virtualenv needed) or a local `pip install kibisis==0.1.0a18` (prebuilt native wheels cover Linux `x86_64` and macOS `universal2` in `0.1.0a18`, adding Linux `aarch64` and Windows `x86_64` from `0.1.0a19`):
 
 ```bash
 mkdir -p ~/.config/kibisis
@@ -67,16 +67,16 @@ Start Claude Code (`claude`) and run:
 > Check `kibisis_health`, store a note under category `convention` key `deploy_day` saying `"Deployments go out on Tuesdays after CI is green"`, recall it, and run `kibisis_verify_ledger`.
 
 You should see:
-1. `kibisis_health`: `"status": "healthy"`, `"encryption": {"whole_file": true, "entry_key": true, "plaintext_entries": 0}`, and `"client": {"name": "claude-code", ...}`.
+1. `kibisis_health`: `"status": "healthy"`, `"encryption": {"whole_file": true, "entry_key": true, "plaintext_entries": 0}`, and `"client": {"name": "claude-code", ...}` (the `"client"` field requires `>=0.1.0a19`).
 2. `kibisis_remember`: stored as `epistemic_state: "candidate"`.
-3. `kibisis_recall`: returns the memory labeled `[candidate]` as escaped data.
+3. `kibisis_recall`: returns the memory labeled `state="candidate"` as escaped data.
 4. `kibisis_verify_ledger`: valid SHA-256 chain with zero tampering.
 
 ---
 
 ## Step 4: Promote or reject what the agent learned (from your terminal)
 
-Because models cannot verify their own writes, review candidates directly in a terminal:
+Because models cannot verify their own writes, review candidates directly in a terminal. Run `kibisis-review` from the same git repository directory as Claude Code (or set the same `KIBISIS_SCOPE`) so both commands inspect the same project scope:
 
 ```bash
 export KIBISIS_PASSPHRASE_FILE=~/.config/kibisis/kibisis.key
@@ -96,4 +96,4 @@ uvx --from kibisis==0.1.0a18 kibisis-review reject convention deploy_day
 
 ## Using the same vault from Codex, OpenCode, or another MCP client
 
-Point any stdio MCP client at the same `uvx --from kibisis==0.1.0a18 kibisis-mcp` command with `KIBISIS_PASSPHRASE_FILE`. The SQLCipher file and file-backed fencing leases coordinate safely across processes on the same machine, and `kibisis_health` reports which client harness connected via MCP `initialize`.
+Point any stdio MCP client at the same `uvx --from kibisis==0.1.0a18 kibisis-mcp` command with `KIBISIS_PASSPHRASE_FILE`. SQLCipher and SQLite WAL serialize writes safely across local processes on the same machine (`kibisis-mcp` does not open a fencing lease coordinator; `FileLeaseCoordinator` is an explicit library API), and `kibisis_health` reports which client harness connected via MCP `initialize` (`>=0.1.0a19`).

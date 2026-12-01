@@ -87,12 +87,14 @@ jobs:
           python-version: ${{ matrix.python-version }}
 
       - name: Set up Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master, pinned 2026-10-25
+        with:
+          toolchain: 1.97.1
 
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install pydantic cryptography sqlcipher3 pytest hatchling build maturin
+          pip install pydantic cryptography sqlcipher3 numpy pytest hatchling build maturin
 
       # K-C: the lease coordinator and the format-3 journal hashes are the crate's; the Python package
       # requires the kibisis_native extension (no fallback), so it is built and installed first.

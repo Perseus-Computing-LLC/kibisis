@@ -8,6 +8,7 @@ import hashlib
 import hmac
 import json
 import os
+import threading
 from typing import Any, Dict, List, Optional, Tuple
 
 from cryptography.hazmat.primitives import hashes
@@ -31,6 +32,7 @@ class AESGCMCryptoEnvelopeProvider(CryptoEnvelopeProvider):
     """AES-256-GCM authenticated encryption with PBKDF2-HMAC-SHA256 key derivation."""
 
     ITERATIONS = 600_000  # new envelopes; older ones carry their own count
+    MIN_ITERATIONS = 100_000  # floor for foreign envelopes (0.1.0a1 used 100k)
     #: Highest stored iteration count ``decrypt`` will run. The count is not authenticated (it is
     #: read before the tag check), so a writer with database access could otherwise set it to 10**9
     #: and stall every read. Twice the current default leaves room to raise ITERATIONS once.
@@ -46,11 +48,15 @@ class AESGCMCryptoEnvelopeProvider(CryptoEnvelopeProvider):
             raise ValueError(f"salt must be at least {self.SALT_LENGTH} bytes")
         self._salt = salt
         self._cache: dict[tuple[bytes, bytes, int], bytes] = {}
+        self._cache_lock = threading.Lock()
 
     def _derive_key(self, passphrase: str, salt: bytes, iterations: int | None = None) -> bytes:
-        iters = iterations or self.ITERATIONS
+        iters = self.ITERATIONS if iterations is None else iterations
+        if not isinstance(iters, int) or isinstance(iters, bool) or iters < 1 or iters > self.MAX_ITERATIONS:
+            raise ValueError(f"Invalid PBKDF2 iteration count: {iters}")
         ck = (hashlib.sha256(passphrase.encode("utf-8")).digest(), salt, iters)
-        hit = self._cache.get(ck)
+        with self._cache_lock:
+            hit = self._cache.get(ck)
         if hit is not None:
             return hit
         kdf = PBKDF2HMAC(
@@ -60,9 +66,10 @@ class AESGCMCryptoEnvelopeProvider(CryptoEnvelopeProvider):
             iterations=iters,
         )
         key = kdf.derive(passphrase.encode("utf-8"))
-        if len(self._cache) >= 64:
-            self._cache.clear()
-        self._cache[ck] = key
+        with self._cache_lock:
+            if len(self._cache) >= 64:
+                self._cache.clear()
+            self._cache[ck] = key
         return key
 
     def stretched_key(self, passphrase: str, salt: bytes) -> bytes:
@@ -113,11 +120,18 @@ class AESGCMCryptoEnvelopeProvider(CryptoEnvelopeProvider):
 
     def decrypt_foreign(self, envelope: EncryptedEnvelope, passphrase: str, aad: Optional[bytes] = None) -> bytes:
         """Open an envelope sealed under another salt (a tombstone carried over from another vault that
-        shares the passphrase). The envelope's iteration count is honoured up to :attr:`MAX_ITERATIONS`."""
-        if envelope.iterations > self.MAX_ITERATIONS:
+        shares the passphrase). The envelope's iteration count must sit within
+        ``[MIN_ITERATIONS, MAX_ITERATIONS]``."""
+        if (
+            not isinstance(envelope.iterations, int)
+            or isinstance(envelope.iterations, bool)
+            or envelope.iterations < self.MIN_ITERATIONS
+            or envelope.iterations > self.MAX_ITERATIONS
+        ):
             # Checked before PBKDF2 runs: the cost is paid before the tag could reject the row.
             raise ValueError(
-                f"Envelope iteration count {envelope.iterations} exceeds the limit {self.MAX_ITERATIONS}"
+                f"Envelope iteration count {envelope.iterations} is outside "
+                f"[{self.MIN_ITERATIONS}, {self.MAX_ITERATIONS}]"
             )
         return self._open(envelope, passphrase, base64.b64decode(envelope.salt_b64), envelope.iterations, aad)
 
@@ -126,7 +140,11 @@ class AESGCMCryptoEnvelopeProvider(CryptoEnvelopeProvider):
     ) -> bytes:
         if envelope.cipher != "aes-256-gcm":
             raise ValueError(f"Unsupported cipher: {envelope.cipher}")
+        if envelope.kdf != "pbkdf2-sha256":
+            raise ValueError(f"Unsupported KDF: {envelope.kdf}")
         nonce = base64.b64decode(envelope.nonce_b64)
+        if len(nonce) != self.NONCE_LENGTH:
+            raise ValueError(f"Invalid GCM nonce length: expected {self.NONCE_LENGTH} bytes, got {len(nonce)}")
         ciphertext = base64.b64decode(envelope.ciphertext_b64)
         tag = base64.b64decode(envelope.tag_b64) if envelope.tag_b64 else b""
         key = self._derive_key(passphrase, salt, iterations)

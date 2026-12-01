@@ -239,10 +239,11 @@ class AdmissionReviewMixin:
         queue = [retired_ref]
         while queue:
             ref = queue.pop(0)
+            escaped_ref = json.dumps(ref).replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
             cursor.execute(
                 "SELECT id, category, key, metadata_json, epistemic_state, origin FROM entities "
-                "WHERE scope = ? AND archived = 0 AND epistemic_state != 'revoked' AND metadata_json LIKE ?",
-                (scope, f'%{json.dumps(ref)}%'),
+                "WHERE scope = ? AND archived = 0 AND epistemic_state != 'revoked' AND metadata_json LIKE ? ESCAPE '\\'",
+                (scope, f"%{escaped_ref}%"),
             )
             for dep in cursor.fetchall():
                 dep_ref = f"{dep['category']}:{dep['key']}"
@@ -569,8 +570,8 @@ class AdmissionReviewMixin:
             fencing_token=fencing_token,
             resource=resource,
             holder_id=holder_id,
-            supersedes_key=proposal["key"] if proposal else None,
-            supersedes_category=proposal["category"] if proposal else None,
+            supersedes_key=proposal.get("key") if isinstance(proposal, dict) else None,
+            supersedes_category=proposal.get("category") if isinstance(proposal, dict) else None,
         )
 
     def evaluate_abstention(
