@@ -328,5 +328,118 @@ class TestReviewCommand(unittest.TestCase):
                         os.environ[k] = v
 
 
+class TestClientInfoAndStdioHandshake(unittest.TestCase):
+    def test_initialize_captures_and_sanitizes_client_info(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            vault = SQLiteMemoryVault(str(Path(tmp) / "vault.db"), passphrase=TEST_KEY)
+            try:
+                server = KibisisMCPServer(vault=vault, scope="default")
+                resp = server.handle_request({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {
+                        "protocolVersion": "2024-11-05",
+                        "clientInfo": {"name": "claude-code\n\x00evil", "version": "1.2.3\t" + "x" * 90},
+                    },
+                })
+                self.assertIn("result", resp)
+                self.assertEqual(server.client_info["name"], "claude-codeevil")
+                self.assertEqual(len(server.client_info["version"]), 64)
+
+                health_text, is_err = _call(server, "kibisis_health", {})
+                self.assertFalse(is_err)
+                health = json.loads(health_text)
+                self.assertEqual(health["client"]["name"], "claude-codeevil")
+
+                # A refusal journals the connected client harness name in detail.
+                _, bad_err = _call(server, "kibisis_remember", {"category": "c", "key": "k", "content": "hi", "scope": "other"})
+                self.assertTrue(bad_err)
+            finally:
+                vault.close()
+
+    def test_stdio_subprocess_claude_code_flow(self):
+        import subprocess
+        import sys
+
+        with tempfile.TemporaryDirectory() as tmp:
+            key_file = Path(tmp) / "vault.key"
+            key_file.write_text(TEST_KEY, encoding="utf-8")
+            key_file.chmod(0o600)
+            env = {
+                **os.environ,
+                "KIBISIS_DB_PATH": str(Path(tmp) / "vault.sqlite"),
+                "KIBISIS_PASSPHRASE_FILE": str(key_file),
+                "KIBISIS_SCOPE": "demo",
+                "KIBISIS_VERIFICATION_QUORUM": "1",
+            }
+            env.pop("KIBISIS_PASSPHRASE", None)
+            messages = [
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {
+                        "protocolVersion": "2024-11-05",
+                        "clientInfo": {"name": "claude-code", "version": "2.0.0"},
+                    },
+                },
+                {"jsonrpc": "2.0", "method": "notifications/initialized"},
+                {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+                {
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "kibisis_remember",
+                        "arguments": {
+                            "category": "convention",
+                            "key": "deploy_day",
+                            "content": "Deployments go out on Tuesdays after CI is green",
+                        },
+                    },
+                },
+                {
+                    "jsonrpc": "2.0",
+                    "id": 4,
+                    "method": "tools/call",
+                    "params": {"name": "kibisis_recall", "arguments": {"query": "Tuesdays deployments"}},
+                },
+                {
+                    "jsonrpc": "2.0",
+                    "id": 5,
+                    "method": "tools/call",
+                    "params": {"name": "kibisis_verify_ledger", "arguments": {}},
+                },
+                {
+                    "jsonrpc": "2.0",
+                    "id": 6,
+                    "method": "tools/call",
+                    "params": {"name": "kibisis_health", "arguments": {}},
+                },
+            ]
+            stdin_payload = "\n".join(json.dumps(m) for m in messages) + "\n"
+            proc = subprocess.run(
+                [sys.executable, "-m", "kibisis.mcp_server"],
+                input=stdin_payload,
+                capture_output=True,
+                text=True,
+                env=env,
+                timeout=30,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            replies = {r["id"]: r for r in (json.loads(line) for line in proc.stdout.splitlines() if line.strip())}
+            self.assertEqual(set(replies.keys()), {1, 2, 3, 4, 5, 6})
+            self.assertEqual(replies[1]["result"]["serverInfo"]["name"], "kibisis-mcp")
+            self.assertFalse(replies[3]["result"]["isError"])
+            self.assertIn("Tuesdays", replies[4]["result"]["content"][0]["text"])
+            self.assertFalse(replies[5]["result"]["isError"])
+            health = json.loads(replies[6]["result"]["content"][0]["text"])
+            self.assertEqual(health["status"], "healthy")
+            self.assertEqual(health["client"], {"name": "claude-code", "version": "2.0.0"})
+            self.assertEqual(health["active_entities"], 1)
+
+
 if __name__ == "__main__":
     unittest.main()

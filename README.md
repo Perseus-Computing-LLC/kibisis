@@ -75,6 +75,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ### As an MCP server
 
+#### Claude Code (2-minute setup)
+
+```bash
+mkdir -p ~/.config/kibisis
+uvx --from kibisis==0.1.0a18 kibisis-keygen ~/.config/kibisis/kibisis.key
+
+claude mcp add --transport stdio kibisis \
+  -e KIBISIS_PASSPHRASE_FILE="$HOME/.config/kibisis/kibisis.key" \
+  -e KIBISIS_VERIFICATION_QUORUM=1 \
+  -- uvx --from kibisis==0.1.0a18 kibisis-mcp
+```
+
+Full walkthrough (including `.mcp.json`, verification prompts, and Codex/OpenCode): [docs/claude-code.md](docs/claude-code.md).
+
+#### Generic stdio MCP
+
 ```bash
 python -m kibisis.keys ~/.config/kibisis/kibisis.key     # once: creates a key file with mode 0600
 export KIBISIS_PASSPHRASE_FILE=~/.config/kibisis/kibisis.key
@@ -144,6 +160,7 @@ Report a vulnerability to contact@perseuscomputing.com with `[SECURITY]` in the 
 - [telarch.ai/kibisis](https://telarch.ai/kibisis): overview and a live demo of the lease coordinator
 - [telarch.ai/chatgpt](https://telarch.ai/chatgpt): Telarch as an app for ChatGPT and a plugin for Codex
 - [Documentation (docs.rs)](https://docs.rs/kibisis)
+- [Claude Code quickstart](docs/claude-code.md): 2-minute encrypted MCP setup for Claude Code, Codex, and OpenCode
 - [Agent Memory Leaderboard adapter](deploy/aml/README.md): `kibisis aml-serve`, the AML Add/Search API over Kibisis vaults
 - [Changelog](CHANGELOG.md)
 
