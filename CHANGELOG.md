@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.0-alpha.19] - 2026-12-01
+
 ### Added
 - **AML opt-in retrieval improvements (PR #43, PR #44).** Added opt-in `--word-forms`, `--resolve-dates`,
   `--fill-tokens`, and local ONNX `--dense` hybrid retrieval (`--dense-fusion`, `--dense-weight`,
