@@ -111,16 +111,16 @@ An entry becomes verified once the vault's verification quorum of operating-syst
 
 ## Measured
 
-Medians of five runs of [telarch-benchmarks](https://github.com/Perseus-Computing-LLC/telarch-benchmarks) v0.1.0-alpha.12 against kibisis 0.1.0-alpha.15 (the Rust crate, and the Python package 0.1.0a16 for the multi-process rows), with synthetic data on one EC2 m8azn.metal-12xl bare-metal server. Every run, its range and the command that reproduces it are on [telarch.ai/evidence](https://telarch.ai/evidence).
+Medians of five runs of [telarch-benchmarks](https://github.com/Perseus-Computing-LLC/telarch-benchmarks) v0.1.0-alpha.13 against kibisis 0.1.0-alpha.19 (the Rust crate, and the Python package 0.1.0a19 for the multi-process rows), with synthetic data on one EC2 m8azn.metal-12xl bare-metal server. Every run, its range and the command that reproduces it are on [telarch.ai/evidence](https://telarch.ai/evidence).
 
 | Measurement | Result |
 | --- | --- |
 | Times two holders had the same lease, in 64,000 contended attempts from 16 and 32 threads | 0 |
 | Fencing tokens that went backwards | 0 |
-| Times two processes held the lease at once, 2 to 32 processes sharing one lease directory | 0 |
+| Times two processes held the lease at once, 2 to 32 processes sharing one lease directory | 0 (counted since telarch-benchmarks v0.1.0-alpha.13; the earlier test script reported a fixed 0) |
 | Late write from a paused holder | rejected |
 | Lease state after its holder is killed with SIGKILL while holding the lease | intact |
-| Lease decisions per second under contention, 16 threads, in memory (Rust coordinator; counts every acquire attempt, about 95% of which were rejected, so this is not acquire-release cycles and not the Python package's file coordinator, which crosses processes) | 1,290,854 |
+| Lease decisions per second under contention, 16 threads, in memory (Rust coordinator; counts every acquire attempt, about 95% of which were rejected, so this is not acquire-release cycles and not the Python package's file coordinator, which crosses processes) | 1,297,264 |
 
 ## How it works
 
