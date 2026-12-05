@@ -7,6 +7,45 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Spill purge with an evidence record.** `SQLiteMemoryVault.spill_purge()` and `python -m kibisis spill-purge`
+  remove a value from every store inside the vault file in one operation: the value is found by entry, by
+  the value itself or by a search pattern; it is tombstoned in every scope; every copy is deleted, live or
+  archived; the search indexes, the write-ahead log and the free pages are scrubbed; then the result is
+  checked (no cell of any table holds the value, the pattern or a word only the purged values had;
+  `freelist_count` 0; write-ahead log empty; journal chain valid). It returns a record with counts, keyed
+  digests and key fingerprints and no content, entry names or pattern; the record's JSON Schema is
+  `kibisis.spill.evidence_schema()` and `validate_evidence_record()` checks a record without a schema
+  library. The record is written to a file (mode 0600), noted in the journal as a `spill_purge` event and
+  mirrored to the Argus ledger as `kibisis.spill_purge` with the file's SHA-256. Principal only: a request
+  with a `model`, `tool` or `unknown` origin is refused, and the command line refuses to run without a
+  terminal. The pattern and values are prompted for without echo and are not journaled.
+- **`rekey()`: rotate the SQLCipher page key.** After it returns, the file opens only under the new
+  passphrase; the journal gets a `rekey` event with fingerprints of both keys. With `spill-purge --rekey`
+  the key file named by `KIBISIS_PASSPHRASE_FILE` is updated once the vault is under the new key
+  (`keys.stage_keyfile_rotation` / `commit_keyfile_rotation`); `--new-keyfile` writes the new key to a
+  new file instead. A rekey cut short is finished or ignored by the next open, whichever the file's state
+  calls for. SQLCipher vaults only.
+- **`_dense.purge_texts_in_cache_file()`** removes the cached vectors of given texts from a dense vector
+  cache file under every kind and user, and `spill_purge(dense_caches=[...])` calls it.
+
+### Limits of the above (read before relying on it)
+- The dense vector tables are in the AML adapter's own cache file, not in the vault file, so
+  `tombstone()` and `scrub()` never reached them and still do not (a test pins this). Only a spill purge
+  that is given the cache path removes them, and only vectors embedded from the exact text (or its
+  200-word pieces). When in doubt, delete the cache file; it is rebuilt on demand.
+- The journal keeps the category, key and scope of purged entries in clear. A purge counts those rows as
+  outstanding, and its check does not pass when a journal row holds the value or the pattern itself.
+- `rekey()` changes the page key, which is what protects old file images and write-ahead frames on the
+  storage medium. The keys for entry sealing, signatures, value digests and the term index are kept
+  (wrapped under the new passphrase), so nothing is rewritten and the journal stays valid. Two
+  consequences: old copies of the file stay readable to anyone who still has the old passphrase, so the
+  old passphrase has to be destroyed everywhere (the record names this as outstanding unless the key file
+  was updated); and after a rekey, the sealed tombstone digests and the trust seal in this vault's
+  snapshots open only in this vault, not in another vault that shares the new passphrase.
+- Snapshot files, backups and anything outside the vault file (transcripts, logs, the storage medium) are
+  not tracked or touched; the record lists them as outstanding.
+
 ## [0.1.0-alpha.19] - 2026-12-01
 
 ### Added

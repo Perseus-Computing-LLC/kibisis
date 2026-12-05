@@ -239,6 +239,53 @@ class EmbedCache:
             self._db.close()
 
 
+def purge_texts_in_cache_file(
+    path: Any, texts: Iterable[str], *, piece_words: int = PIECE_WORDS
+) -> Dict[str, int]:
+    """Remove the cached vectors of ``texts`` from one cache file, under every kind and every user.
+
+    The cache is keyed by the SHA-256 of the exact string that was embedded, so a text is looked up
+    as given, stripped, and as each of its ``piece_words`` windows (the strings an adapter embeds).
+    A vector embedded from a different rendering of the same content is not found this way: delete
+    the cache file instead, it is rebuilt on demand. Deleted cells are zeroed and the file is
+    vacuumed. Piece matrices a running process holds in memory are not touched; restart it.
+
+    Returns ``vectors_removed``, ``links_removed`` (per-user references) and ``remaining`` (rows
+    still stored under any of the looked-up keys, 0 when the purge held).
+    """
+    path = str(path)
+    if not os.path.isfile(path):
+        raise FileNotFoundError(path)
+    keys = set()
+    for text in texts:
+        if not text:
+            continue
+        for candidate in (text, text.strip(), *pieces(text, piece_words=piece_words)):
+            if candidate:
+                keys.add(EmbedCache.key(candidate))
+    out = {"vectors_removed": 0, "links_removed": 0, "remaining": 0}
+    conn = sqlite3.connect(path, timeout=120)
+    try:
+        try:
+            conn.execute("PRAGMA secure_delete = ON")
+            with conn:
+                for k in keys:
+                    out["links_removed"] += conn.execute("DELETE FROM user_vectors WHERE sha256 = ?", (k,)).rowcount
+                    out["vectors_removed"] += conn.execute("DELETE FROM vectors WHERE sha256 = ?", (k,)).rowcount
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            conn.execute("VACUUM")
+            for k in keys:
+                for table in ("vectors", "user_vectors"):
+                    out["remaining"] += conn.execute(
+                        f"SELECT COUNT(*) FROM {table} WHERE sha256 = ?", (k,)
+                    ).fetchone()[0]
+        except sqlite3.OperationalError as exc:
+            raise ValueError(f"{path} is not a dense vector cache this release can purge: {exc}") from exc
+    finally:
+        conn.close()
+    return out
+
+
 def fuse_chunks(
     bm25_scores: Mapping[str, float],
     dense_scores: Mapping[str, float],

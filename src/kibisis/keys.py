@@ -107,6 +107,69 @@ def _fsync_dir(directory: str) -> None:
     _atomic.fsync_dir(directory)
 
 
+ROTATION_SUFFIX = ".next"
+
+
+def stage_keyfile_rotation(path: str) -> tuple[str, str]:
+    """Write a new random key beside the key file ``path`` (as ``path + ".next"``, mode 0600) and
+    return ``(pending path, new key)``. The key file itself is not touched until
+    :func:`commit_keyfile_rotation`, so every open before the vault is rekeyed still reads the old key.
+
+    Refuses (``FileExistsError``) when a pending key is already there: an earlier rotation did not
+    finish, and the vault may already be under that key. Commit it or discard it first.
+    """
+    if not os.path.isfile(path):
+        raise FileNotFoundError(errno.ENOENT, "No key file", path)
+    pending = path + ROTATION_SUFFIX
+    key = secrets.token_urlsafe(32)
+    fd = os.open(pending, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    try:
+        view = memoryview((key + "\n").encode("utf-8"))
+        while view:
+            view = view[os.write(fd, view):]
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    _fsync_dir(os.path.dirname(path) or ".")
+    return pending, key
+
+
+def commit_keyfile_rotation(path: str) -> None:
+    """Make the pending key the key in ``path``, then remove the pending file.
+
+    The old key is overwritten where it lies (same file, then fsync) instead of being replaced by a
+    rename, so a filesystem that writes in place no longer holds it. Storage that redirects writes
+    (flash translation layers, copy-on-write filesystems, snapshots, backups of the key file) can
+    still hold the old bytes; removing those is outside what this function can do. A run killed part
+    way leaves the pending file, and running this again finishes the job.
+    """
+    pending = path + ROTATION_SUFFIX
+    with open(pending, "rb") as handle:
+        data = handle.read()
+    if not data.strip():
+        raise ValueError(f"Pending key file {pending} is empty.")
+    fd = os.open(path, os.O_WRONLY)
+    try:
+        view = memoryview(data)
+        while view:
+            view = view[os.write(fd, view):]
+        os.ftruncate(fd, len(data))
+        os.fsync(fd)
+        os.fchmod(fd, 0o600)
+    finally:
+        os.close(fd)
+    os.unlink(pending)
+    _fsync_dir(os.path.dirname(path) or ".")
+
+
+def discard_keyfile_rotation(path: str) -> None:
+    """Remove a pending key that no vault was rekeyed to."""
+    try:
+        os.unlink(path + ROTATION_SUFFIX)
+    except FileNotFoundError:
+        pass
+
+
 def generate_keyfile(path: str) -> None:
     """Create a new 256-bit random key file with mode 0600. Refuses to overwrite.
 
