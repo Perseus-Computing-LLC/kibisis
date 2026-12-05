@@ -18,6 +18,8 @@ crate-type = ["cdylib", "rlib"]
 # against the interpreter instead (an extension module has no libpython to link its tests with).
 default = ["extension-module"]
 extension-module = ["pyo3/extension-module"]
+# Build the journal hashing against the system OpenSSL 3 libcrypto (see the `fips` feature of kibisis).
+fips = ["kibisis/fips"]
 
 [dependencies]
 kibisis = { path = "../.." }

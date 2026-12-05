@@ -13,7 +13,17 @@ readme = "README.md"
 keywords = ["ai", "agents", "cognitive", "telarch"]
 categories = ["development-tools"]
 
+[features]
+default = []
+# Opt-in. SHA-256 and HMAC-SHA256 become calls into the system OpenSSL 3 libcrypto, linked
+# dynamically (never the `vendored` feature of the openssl crate), so the provider the host has
+# made the default does the work: on a host in FIPS mode, its OpenSSL FIPS provider. Needs OpenSSL 3
+# headers at build time. Without this feature the crate has no dependencies.
+fips = ["dep:openssl", "dep:openssl-sys"]
+
 [dependencies]
+openssl = { version = "0.10.81", optional = true }
+openssl-sys = { version = "0.9.117", optional = true }
 
 [dev-dependencies]
 serde_json = "1"

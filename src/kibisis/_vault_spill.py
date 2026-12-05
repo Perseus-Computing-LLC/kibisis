@@ -34,6 +34,7 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set,
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
+from . import fips as _fips
 from .crypto import AESGCMCryptoEnvelopeProvider
 
 KEY_WRAP = "key_wrap"
@@ -61,8 +62,8 @@ class WrappedKeyProvider(AESGCMCryptoEnvelopeProvider):
     """The vault's entry envelope provider after a rekey: the envelope key is the one the vault has
     always used, handed over unwrapped, instead of a key derived from the (new) passphrase."""
 
-    def __init__(self, salt: bytes, content_key: bytes) -> None:
-        super().__init__(salt=salt)
+    def __init__(self, salt: bytes, content_key: bytes, *, require_fips: Optional[bool] = None) -> None:
+        super().__init__(salt=salt, require_fips=require_fips)
         self._content_key = bytes(content_key)
 
     def _derive_key(self, passphrase: str, salt: bytes, iterations: Optional[int] = None) -> bytes:
@@ -71,30 +72,50 @@ class WrappedKeyProvider(AESGCMCryptoEnvelopeProvider):
         return super()._derive_key(passphrase, salt, iterations)
 
 
-def _wrap_key(passphrase: str, salt: bytes) -> bytes:
-    return AESGCMCryptoEnvelopeProvider().stretched_key(passphrase, salt + _WRAP_SALT_SUFFIX)
+def _wrap_key(passphrase: str, salt: bytes, require_fips: Optional[bool] = None) -> bytes:
+    return AESGCMCryptoEnvelopeProvider(require_fips=require_fips).stretched_key(passphrase, salt + _WRAP_SALT_SUFFIX)
 
 
-def wrap_keys(passphrase: str, salt: bytes, keys: Sequence[bytes]) -> str:
-    """Seal the vault's four working keys (envelope, signing, digest, term) under ``passphrase``."""
+def wrap_keys(passphrase: str, salt: bytes, keys: Sequence[bytes], *, require_fips: Optional[bool] = None) -> str:
+    """Seal the vault's four working keys (envelope, signing, digest, term) under ``passphrase``.
+
+    ``require_fips`` (``None`` reads ``KIBISIS_REQUIRE_FIPS``): the OpenSSL provider generates the
+    IV (see :mod:`kibisis.fips`). The stored wrap has the same form and opens either way."""
     if len(keys) != 4 or any(len(k) != 32 for k in keys):
         raise ValueError("a key wrap holds four 32-byte keys")
-    nonce = os.urandom(12)
-    sealed = AESGCM(_wrap_key(passphrase, salt)).encrypt(nonce, b"".join(keys), _WRAP_AAD + salt)
+    if _fips.required(require_fips):
+        nonce, ciphertext, tag = _fips.seal(
+            _wrap_key(passphrase, salt, True), b"".join(keys), _WRAP_AAD + salt
+        )
+        sealed = ciphertext + tag
+    else:
+        nonce = os.urandom(12)
+        sealed = AESGCM(_wrap_key(passphrase, salt, False)).encrypt(nonce, b"".join(keys), _WRAP_AAD + salt)
     return json.dumps({
         "v": 1, "nonce": base64.b64encode(nonce).decode("ascii"), "ct": base64.b64encode(sealed).decode("ascii"),
     })
 
 
-def unwrap_keys(passphrase: str, salt: bytes, blob: Any) -> Optional[Tuple[bytes, bytes, bytes, bytes]]:
-    """The four keys of a wrap that opens under ``passphrase``, or None (another passphrase, or damage)."""
+def unwrap_keys(
+    passphrase: str, salt: bytes, blob: Any, *, require_fips: Optional[bool] = None
+) -> Optional[Tuple[bytes, bytes, bytes, bytes]]:
+    """The four keys of a wrap that opens under ``passphrase``, or None (another passphrase, or damage).
+
+    With FIPS required, a process or passphrase that does not meet it raises
+    :class:`kibisis.fips.FipsRequiredError` instead of reading as "not this passphrase"."""
+    if _fips.required(require_fips):
+        _fips.check()
+        _fips.check_passphrase(passphrase)
+        require_fips = True
+    else:
+        require_fips = False
     try:
         if isinstance(blob, (bytes, bytearray, memoryview)):
             blob = bytes(blob).decode("utf-8")
         doc = json.loads(blob)
         if doc.get("v") != 1:
             return None
-        plain = AESGCM(_wrap_key(passphrase, salt)).decrypt(
+        plain = AESGCM(_wrap_key(passphrase, salt, require_fips)).decrypt(
             base64.b64decode(doc["nonce"]), base64.b64decode(doc["ct"]), _WRAP_AAD + salt
         )
     except Exception:  # noqa: BLE001 - any failure means "not this passphrase"
@@ -107,7 +128,7 @@ def unwrap_keys(passphrase: str, salt: bytes, blob: Any) -> Optional[Tuple[bytes
 def key_fingerprint(passphrase: str, salt: bytes) -> str:
     """A short identifier of a passphrase for this vault. Testing a guess against it costs a full
     PBKDF2 run, the same as testing it against the file."""
-    stretched = AESGCMCryptoEnvelopeProvider().stretched_key(passphrase, salt + _FINGERPRINT_SALT_SUFFIX)
+    stretched = AESGCMCryptoEnvelopeProvider(require_fips=False).stretched_key(passphrase, salt + _FINGERPRINT_SALT_SUFFIX)
     return hashlib.sha256(stretched).hexdigest()[:16]
 
 
@@ -181,7 +202,7 @@ class SpillPurgeMixin:
                 return None
             if blob is None:
                 continue
-            keys = unwrap_keys(passphrase, salt, blob)
+            keys = unwrap_keys(passphrase, salt, blob, require_fips=self._require_fips)
             if keys is not None:
                 self._key_wrap_source = name
                 return keys
@@ -266,7 +287,10 @@ class SpillPurgeMixin:
             old_fp = key_fingerprint(old_passphrase, salt)
             new_fp = key_fingerprint(new_passphrase, salt)
             content_key = self.crypto_provider.stretched_key(old_passphrase, salt)
-            blob = wrap_keys(new_passphrase, salt, (content_key, self._signing_key, self._digest_key, self._term_key))
+            blob = wrap_keys(
+                new_passphrase, salt, (content_key, self._signing_key, self._digest_key, self._term_key),
+                require_fips=self._require_fips,
+            )
             try:
                 with self._write_tx() as cursor:
                     self._set_meta(cursor, KEY_WRAP_PENDING, blob)
@@ -276,7 +300,7 @@ class SpillPurgeMixin:
                 self._leave_failed_transaction()
                 raise
             self.passphrase = new_passphrase
-            self.crypto_provider = WrappedKeyProvider(salt, content_key)
+            self.crypto_provider = WrappedKeyProvider(salt, content_key, require_fips=self._require_fips)
             with self._write_tx() as cursor:
                 self._set_meta(cursor, KEY_WRAP, blob)
                 cursor.execute("DELETE FROM vault_meta WHERE key = ?", (KEY_WRAP_PENDING,))

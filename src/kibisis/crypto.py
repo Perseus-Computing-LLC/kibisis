@@ -15,6 +15,7 @@ from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDFExpand
 from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
+from . import fips as _fips
 from .models import EncryptedEnvelope
 from .protocols import CryptoEnvelopeProvider
 
@@ -26,6 +27,10 @@ TOMBSTONE_BINDING = "tombstone-v2"
 ENTRY_SIGNATURE_PREFIX = "v2:"
 #: Appended to a vault's KDF salt so its integrity keys are derived apart from its content key.
 _INTEGRITY_SALT_SUFFIX = b"/kibisis-integrity-v2"
+#: The same for a vault whose three integrity keys are segments of one PBKDF2 output
+#: (``fips.SUBKEY_PBKDF2_SEGMENTS``). A different suffix, so the first segment is never the key the
+#: HKDF scheme expands.
+_INTEGRITY_SEGMENTS_SALT_SUFFIX = b"/kibisis-integrity-v3-segments"
 
 
 class AESGCMCryptoEnvelopeProvider(CryptoEnvelopeProvider):
@@ -41,11 +46,20 @@ class AESGCMCryptoEnvelopeProvider(CryptoEnvelopeProvider):
     SALT_LENGTH = 16
     NONCE_LENGTH = 12
 
-    def __init__(self, salt: bytes | None = None) -> None:
+    def __init__(self, salt: bytes | None = None, *, require_fips: Optional[bool] = None) -> None:
         """``salt``: optional fixed salt (a vault passes its own). One salt per vault means one key derivation,
-        not one per entry; every message still gets a fresh random nonce."""
+        not one per entry; every message still gets a fresh random nonce.
+
+        ``require_fips`` (``None`` reads ``KIBISIS_REQUIRE_FIPS``): refuse to be built unless the
+        process's cryptography runs in an OpenSSL FIPS provider, refuse a passphrase under 8
+        characters, take a salt this provider generates from OpenSSL's random generator, and seal
+        with an IV the OpenSSL provider generates (see :mod:`kibisis.fips`). Envelopes come out in
+        the same form and open either way."""
         if salt is not None and len(salt) < self.SALT_LENGTH:
             raise ValueError(f"salt must be at least {self.SALT_LENGTH} bytes")
+        self._require_fips = _fips.required(require_fips)
+        if self._require_fips:
+            _fips.check()
         self._salt = salt
         self._cache: dict[tuple[bytes, bytes, int], bytes] = {}
         self._cache_lock = threading.Lock()
@@ -54,6 +68,8 @@ class AESGCMCryptoEnvelopeProvider(CryptoEnvelopeProvider):
         iters = self.ITERATIONS if iterations is None else iterations
         if not isinstance(iters, int) or isinstance(iters, bool) or iters < 1 or iters > self.MAX_ITERATIONS:
             raise ValueError(f"Invalid PBKDF2 iteration count: {iters}")
+        if self._require_fips:
+            _fips.check_passphrase(passphrase)
         ck = (hashlib.sha256(passphrase.encode("utf-8")).digest(), salt, iters)
         with self._cache_lock:
             hit = self._cache.get(ck)
@@ -78,16 +94,22 @@ class AESGCMCryptoEnvelopeProvider(CryptoEnvelopeProvider):
 
     def encrypt(self, plaintext: bytes, passphrase: str, aad: Optional[bytes] = None) -> EncryptedEnvelope:
         """Seal ``plaintext``. ``aad`` is authenticated but not stored: decryption needs the same bytes."""
-        salt = self._salt if self._salt is not None else os.urandom(self.SALT_LENGTH)
-        nonce = os.urandom(self.NONCE_LENGTH)
-        key = self._derive_key(passphrase, salt)
+        if self._require_fips:
+            salt = self._salt if self._salt is not None else _fips.random_bytes(self.SALT_LENGTH)
+            key = self._derive_key(passphrase, salt)
+            # The OpenSSL provider generates the IV; none is passed in.
+            nonce, ciphertext, tag = _fips.seal(key, plaintext, aad)
+        else:
+            salt = self._salt if self._salt is not None else os.urandom(self.SALT_LENGTH)
+            nonce = os.urandom(self.NONCE_LENGTH)
+            key = self._derive_key(passphrase, salt)
 
-        aesgcm = AESGCM(key)
-        # In AESGCM, ciphertext has tag appended at the end (16 bytes)
-        encrypted_data = aesgcm.encrypt(nonce, plaintext, associated_data=aad)
+            aesgcm = AESGCM(key)
+            # In AESGCM, ciphertext has tag appended at the end (16 bytes)
+            encrypted_data = aesgcm.encrypt(nonce, plaintext, associated_data=aad)
 
-        ciphertext = encrypted_data[:-16]
-        tag = encrypted_data[-16:]
+            ciphertext = encrypted_data[:-16]
+            tag = encrypted_data[-16:]
 
         return EncryptedEnvelope(
             cipher="aes-256-gcm",
@@ -151,8 +173,23 @@ class AESGCMCryptoEnvelopeProvider(CryptoEnvelopeProvider):
         return AESGCM(key).decrypt(nonce, ciphertext + tag, associated_data=aad)
 
 
-def derive_vault_keys(passphrase: str, vault_salt: bytes) -> Tuple[bytes, bytes, bytes]:
+def derive_vault_keys(
+    passphrase: str,
+    vault_salt: bytes,
+    *,
+    scheme: str = _fips.SUBKEY_HKDF,
+    require_fips: Optional[bool] = None,
+) -> Tuple[bytes, bytes, bytes]:
     """Return a vault's (signing key, digest key, term key).
+
+    ``scheme`` is the vault's ``subkey_kdf`` record. The default, for a vault without the record,
+    is the derivation described below. ``fips.SUBKEY_PBKDF2_SEGMENTS`` runs PBKDF2-HMAC-SHA256 once
+    (600,000 iterations, the vault's salt plus its own fixed suffix) for 96 bytes and returns bytes
+    0-31, 32-63 and 64-95 as the three keys, with no second derivation step.
+
+    ``require_fips`` (``None`` reads ``KIBISIS_REQUIRE_FIPS``): refuse the default scheme with
+    :class:`kibisis.fips.FipsRequiredError`, since its HKDF step is not a key derivation the
+    OpenSSL provider performs, and apply the process and passphrase checks of :mod:`kibisis.fips`.
 
     All three come from one PBKDF2-HMAC-SHA256 stretch of the passphrase (600,000 iterations) under the
     vault's salt plus a fixed suffix, so they are separate from the content key, and are split with
@@ -163,16 +200,40 @@ def derive_vault_keys(passphrase: str, vault_salt: bytes) -> Tuple[bytes, bytes,
     (``SQLiteMemoryVault._term_token``). It is its own key so that a token can never be mistaken for, or
     turned into, an entry signature or a value digest.
     """
-    root = AESGCMCryptoEnvelopeProvider().stretched_key(passphrase, vault_salt + _INTEGRITY_SALT_SUFFIX)
+    fips_required = _fips.required(require_fips)
+    if scheme == _fips.SUBKEY_PBKDF2_SEGMENTS:
+        if fips_required:
+            _fips.check()
+            _fips.check_passphrase(passphrase)
+        okm = PBKDF2HMAC(
+            algorithm=hashes.SHA256(),
+            length=96,
+            salt=vault_salt + _INTEGRITY_SEGMENTS_SALT_SUFFIX,
+            iterations=AESGCMCryptoEnvelopeProvider.ITERATIONS,
+        ).derive(passphrase.encode("utf-8"))
+        return okm[:32], okm[32:64], okm[64:]
+    if scheme != _fips.SUBKEY_HKDF:
+        raise ValueError(f"Unknown vault key derivation: {scheme!r}")
+    if fips_required:
+        raise _fips.FipsRequiredError(_fips.HKDF_VAULT_REFUSAL)
+    root = AESGCMCryptoEnvelopeProvider(require_fips=False).stretched_key(
+        passphrase, vault_salt + _INTEGRITY_SALT_SUFFIX
+    )
     signing = HKDFExpand(algorithm=hashes.SHA256(), length=32, info=b"kibisis entry signature v2").derive(root)
     digest = HKDFExpand(algorithm=hashes.SHA256(), length=32, info=b"kibisis value digest v2").derive(root)
     term = HKDFExpand(algorithm=hashes.SHA256(), length=32, info=b"kibisis term index v1").derive(root)
     return signing, digest, term
 
 
-def derive_integrity_keys(passphrase: str, vault_salt: bytes) -> Tuple[bytes, bytes]:
+def derive_integrity_keys(
+    passphrase: str,
+    vault_salt: bytes,
+    *,
+    scheme: str = _fips.SUBKEY_HKDF,
+    require_fips: Optional[bool] = None,
+) -> Tuple[bytes, bytes]:
     """Return a vault's (signing key, digest key): the first two keys of :func:`derive_vault_keys`."""
-    signing, digest, _ = derive_vault_keys(passphrase, vault_salt)
+    signing, digest, _ = derive_vault_keys(passphrase, vault_salt, scheme=scheme, require_fips=require_fips)
     return signing, digest
 
 
@@ -264,7 +325,9 @@ VAULT_META_BOUND_KEYS = VAULT_META_BOUND_KEYS_V1 + ("verification_quorum",)
 #: so a journal emptied, truncated or rolled back under a kept ``vault_meta`` cannot be restarted or
 #: continued below it. A vault without the record keeps the MAC it has (it is set at the next writable
 #: open or append); one with it cannot lose or lower it without the signing key.
-VAULT_META_BOUND_OPTIONAL = ("quorum_dropped_from", "journal_high_water")
+#: ``subkey_kdf`` names how the vault's integrity keys come from the passphrase; only a vault created
+#: with FIPS required has it (see :mod:`kibisis.fips`).
+VAULT_META_BOUND_OPTIONAL = ("quorum_dropped_from", "journal_high_water", "subkey_kdf")
 
 
 def vault_meta_mac(signing_key: bytes, fields: Dict[str, Any], keys: Tuple[str, ...] = VAULT_META_BOUND_KEYS) -> str:

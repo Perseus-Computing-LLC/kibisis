@@ -10,6 +10,17 @@ import stat
 from typing import Mapping, Optional
 
 from . import _atomic
+from . import fips as _fips
+
+
+def _new_key() -> str:
+    """A new random vault key: 32 random bytes as URL-safe text. With ``KIBISIS_REQUIRE_FIPS`` set the
+    bytes come from OpenSSL's random generator instead of the operating system's."""
+    if _fips.required():
+        import base64
+
+        return base64.urlsafe_b64encode(_fips.random_bytes(32)).rstrip(b"=").decode("ascii")
+    return secrets.token_urlsafe(32)
 
 MIN_PASSPHRASE_LENGTH = 12
 ENV_FILE = "KIBISIS_PASSPHRASE_FILE"
@@ -121,7 +132,7 @@ def stage_keyfile_rotation(path: str) -> tuple[str, str]:
     if not os.path.isfile(path):
         raise FileNotFoundError(errno.ENOENT, "No key file", path)
     pending = path + ROTATION_SUFFIX
-    key = secrets.token_urlsafe(32)
+    key = _new_key()
     fd = os.open(pending, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
     try:
         view = memoryview((key + "\n").encode("utf-8"))
@@ -182,7 +193,7 @@ def generate_keyfile(path: str) -> None:
     _sweep_stale_temps(path)
     if os.path.lexists(path):
         raise FileExistsError(errno.EEXIST, "File exists", path)
-    key = (secrets.token_urlsafe(32) + "\n").encode("utf-8")
+    key = (_new_key() + "\n").encode("utf-8")
     temp, fd = _atomic.create_unique(
         lambda: os.path.join(directory, f"{_temp_prefix(path)}{os.getpid()}-{secrets.token_hex(4)}")
     )

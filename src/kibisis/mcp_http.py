@@ -28,7 +28,6 @@ import hmac
 import json
 import logging
 import re
-import secrets
 import signal
 import socketserver
 import threading
@@ -58,8 +57,11 @@ def token_digest(token: str) -> str:
 
 
 def new_token() -> str:
-    """A new member token: 43 URL-safe characters (256 bits)."""
-    return secrets.token_urlsafe(32)
+    """A new member token: 43 URL-safe characters (256 bits). With ``KIBISIS_REQUIRE_FIPS`` set the
+    bytes come from OpenSSL's random generator (see :mod:`kibisis.fips`)."""
+    from .keys import _new_key
+
+    return _new_key()
 
 
 def load_members(path: str) -> Dict[str, str]:

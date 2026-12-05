@@ -23,6 +23,7 @@ from pathlib import Path
 from collections import deque
 from typing import Any, Callable, Deque, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple, Union
 from . import _atomic
+from . import fips as _fips
 from .admission import AdmissionDecision, FactDisposition, MemoryAdmissionGate
 from .crypto import (
     ENTRY_BINDING,
@@ -58,6 +59,7 @@ from ._vault_crypto import (  # noqa: F401  (re-exported)
     EntryIntegrityError,
     EntryIntegrityMixin,
     VaultIntegrityError,
+    _fips_subkey_scheme,
     _rekey_metadata,
     canonicalize_text,
     value_digests,
@@ -265,8 +267,18 @@ class SQLiteMemoryVault(
         pin_quorum: bool = False,
         adopt_keyless: bool = False,
         env: Optional[Mapping[str, str]] = None,
+        require_fips: Optional[bool] = None,
     ) -> None:
         """Open a vault. Entry content is encrypted by default.
+
+        ``require_fips`` (``None`` reads ``KIBISIS_REQUIRE_FIPS``; off unless asked for) refuses to
+        open unless this process's cryptography runs in an OpenSSL FIPS provider, and changes how the
+        vault makes salts, IVs and its integrity keys so that each is one call into that provider
+        (:mod:`kibisis.fips` lists the checks and the changes). A vault created without it is
+        refused with it (:class:`kibisis.fips.FipsRequiredError`); a vault created with it opens
+        with or without it. A caller-supplied ``crypto_provider`` must be an
+        :class:`AESGCMCryptoEnvelopeProvider` built with ``require_fips=True``. It does not cover
+        SQLCipher's page encryption, which is a separate library.
 
         ``adopt_keyless=True`` is the one way to give a passphrase to a plain file that holds content
         and no salt (a vault written without a passphrase). A keyed vault whose ``vault_meta`` and
@@ -366,6 +378,17 @@ class SQLiteMemoryVault(
         self.db_path = str(db_path)
         if cache_mb is not None and int(cache_mb) <= 0:
             raise ValueError("cache_mb must be a positive number of MiB")
+        self._require_fips = _fips.required(require_fips)
+        if self._require_fips:
+            _fips.check()  # before anything touches the file
+            if crypto_provider is not None and not (
+                isinstance(crypto_provider, AESGCMCryptoEnvelopeProvider)
+                and getattr(crypto_provider, "_require_fips", False)
+            ):
+                raise _fips.FipsRequiredError(
+                    "FIPS is required, and the vault cannot check a caller-supplied crypto provider: pass "
+                    "none, or an AESGCMCryptoEnvelopeProvider built with require_fips=True"
+                )
         if crypto_provider is not None:
             _require_aad_support(crypto_provider)  # before anything touches the file
         self.coordinator = coordinator
@@ -410,6 +433,8 @@ class SQLiteMemoryVault(
         passphrase = resolve_passphrase(passphrase)
         if passphrase and len(passphrase) < MIN_PASSPHRASE_LENGTH:
             raise ValueError(f"passphrase must be at least {MIN_PASSPHRASE_LENGTH} characters")
+        if passphrase and self._require_fips:
+            _fips.check_passphrase(passphrase)
         if passphrase is None and crypto_provider is None and on_disk and not allow_plaintext:
             raise EncryptionRequiredError(
                 "No passphrase supplied. Set KIBISIS_PASSPHRASE_FILE (preferred) or KIBISIS_PASSPHRASE, "
@@ -481,7 +506,9 @@ class SQLiteMemoryVault(
                 # checked against the plain file (its key check, or for a 0.1.0a5 file one of its sealed
                 # entries), so a wrong passphrase leaves it untouched. The copy is opened and upgraded
                 # first; the plain file is replaced only once that has succeeded (see below).
-                self._prechecked_keys = self._check_plain_file_passphrase(self.db_path, passphrase)
+                self._prechecked_keys = self._check_plain_file_passphrase(
+                    self.db_path, passphrase, require_fips=self._require_fips
+                )
                 converted_temp = self._migrate_file_to_sqlcipher(
                     self.db_path, passphrase, memory_security=memory_security
                 )
@@ -544,20 +571,24 @@ class SQLiteMemoryVault(
                 initialise = self._needs_keyed_initialisation()
                 with self._write_tx() if initialise else contextlib.nullcontext():
                     salt = self._vault_salt()
+                    self._refuse_subkeys_outside_fips()
                     # A vault whose page key was rotated (rekey) keeps its working keys wrapped under
                     # the current passphrase instead of deriving them from it.
                     wrapped = self._unwrapped_keys(passphrase, salt)
                     if crypto_provider is None:
                         self.crypto_provider = (
-                            WrappedKeyProvider(salt, wrapped[0]) if wrapped is not None
-                            else AESGCMCryptoEnvelopeProvider(salt=salt)
+                            WrappedKeyProvider(salt, wrapped[0], require_fips=self._require_fips)
+                            if wrapped is not None
+                            else AESGCMCryptoEnvelopeProvider(salt=salt, require_fips=self._require_fips)
                         )
                     if wrapped is not None:
                         self._signing_key, self._digest_key, self._term_key = wrapped[1:]
                     elif self._prechecked_keys is not None and self._prechecked_keys[0] == salt:
                         self._signing_key, self._digest_key, self._term_key = self._prechecked_keys[1]
                     else:
-                        self._signing_key, self._digest_key, self._term_key = derive_vault_keys(passphrase, salt)
+                        self._signing_key, self._digest_key, self._term_key = derive_vault_keys(
+                            passphrase, salt, scheme=self._subkey_scheme(), require_fips=self._require_fips
+                        )
                     self._prechecked_keys = None
                     self._keyed = True
                     self._upgrade_integrity()
@@ -671,7 +702,9 @@ class SQLiteMemoryVault(
         return bool(self._sqlcipher_active)
 
     @staticmethod
-    def _check_plain_file_passphrase(path: str, passphrase: str) -> Optional[Tuple[bytes, Tuple[bytes, bytes, bytes]]]:
+    def _check_plain_file_passphrase(
+        path: str, passphrase: str, *, require_fips: bool = False
+    ) -> Optional[Tuple[bytes, Tuple[bytes, bytes, bytes]]]:
         """Check ``passphrase`` against what a plain SQLite vault file stores, before it is converted.
 
         The file is opened read-only with the standard sqlite3 module; nothing is written. With a key
@@ -695,7 +728,8 @@ class SQLiteMemoryVault(
         try:
             try:
                 rows = conn.execute(
-                    "SELECT key, value FROM vault_meta WHERE key IN ('kdf_salt', 'key_check', 'integrity_format')"
+                    "SELECT key, value FROM vault_meta WHERE key IN "
+                    "('kdf_salt', 'key_check', 'integrity_format', 'subkey_kdf')"
                 ).fetchall()
             except sqlite3.OperationalError:
                 return None  # no vault_meta table: nothing to check against
@@ -705,7 +739,9 @@ class SQLiteMemoryVault(
             if salt is None:
                 return None
             salt = bytes(salt)
-            keys = derive_vault_keys(passphrase, salt)
+            # With FIPS required, a file without the record is refused here, before any derivation.
+            scheme = _fips_subkey_scheme(meta.get(_fips.SUBKEY_KDF_META), path)
+            keys = derive_vault_keys(passphrase, salt, scheme=scheme, require_fips=require_fips)
             if stored is not None:
                 expected = hmac.new(keys[0], b"kibisis key check v2", hashlib.sha256).hexdigest()
                 if not hmac.compare_digest(str(stored), expected):
@@ -810,16 +846,20 @@ class SQLiteMemoryVault(
             if passphrase and self._has_meta_key("kdf_salt"):
                 self._was_keyed = True
                 salt = bytes(self._meta("kdf_salt"))
+                self._refuse_subkeys_outside_fips()
                 wrapped = self._unwrapped_keys(passphrase, salt)  # a rekeyed vault: see the writable open
                 if crypto_provider is None:
                     self.crypto_provider = (
-                        WrappedKeyProvider(salt, wrapped[0]) if wrapped is not None
-                        else AESGCMCryptoEnvelopeProvider(salt=salt)
+                        WrappedKeyProvider(salt, wrapped[0], require_fips=self._require_fips)
+                        if wrapped is not None
+                        else AESGCMCryptoEnvelopeProvider(salt=salt, require_fips=self._require_fips)
                     )
                 if wrapped is not None:
                     self._signing_key, self._digest_key, self._term_key = wrapped[1:]
                 else:
-                    self._signing_key, self._digest_key, self._term_key = derive_vault_keys(passphrase, salt)
+                    self._signing_key, self._digest_key, self._term_key = derive_vault_keys(
+                        passphrase, salt, scheme=self._subkey_scheme(), require_fips=self._require_fips
+                    )
                 self._keyed = True
                 # Same order as the writable open (_vault_crypto.py): key check, then the edited-down
                 # integrity_format test, then the upgrade refusal; so an edited record or a wrong

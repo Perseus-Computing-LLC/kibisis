@@ -163,6 +163,7 @@ Report a vulnerability to contact@perseuscomputing.com with `[SECURITY]` in the 
 - [Documentation (docs.rs)](https://docs.rs/kibisis)
 - [Claude Code quickstart](docs/claude-code.md): 2-minute encrypted MCP setup for Claude Code, Codex, and OpenCode
 - [Agent Memory Leaderboard adapter](deploy/aml/README.md): `python -m kibisis aml-serve`, the AML Add/Search API over Kibisis vaults
+- [Running against an OpenSSL FIPS provider](docs/fips.md): the opt-in `fips` build and `require_fips`, and what they do not cover
 - [Changelog](CHANGELOG.md)
 
 ## License
