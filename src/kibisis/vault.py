@@ -62,6 +62,7 @@ from ._vault_crypto import (  # noqa: F401  (re-exported)
     canonicalize_text,
     value_digests,
 )
+from ._vault_spill import SpillPurgeMixin, WrappedKeyProvider
 from ._vault_review import (  # noqa: F401  (re-exported)
     ORIGIN_CLASSES,
     ORIGINS,
@@ -237,6 +238,7 @@ class SQLiteMemoryVault(
     AdmissionReviewMixin,
     SearchRecallMixin,
     TombstoneMixin,
+    SpillPurgeMixin,
     SnapshotMixin,
     MemoryVault,
 ):
@@ -542,9 +544,17 @@ class SQLiteMemoryVault(
                 initialise = self._needs_keyed_initialisation()
                 with self._write_tx() if initialise else contextlib.nullcontext():
                     salt = self._vault_salt()
+                    # A vault whose page key was rotated (rekey) keeps its working keys wrapped under
+                    # the current passphrase instead of deriving them from it.
+                    wrapped = self._unwrapped_keys(passphrase, salt)
                     if crypto_provider is None:
-                        self.crypto_provider = AESGCMCryptoEnvelopeProvider(salt=salt)
-                    if self._prechecked_keys is not None and self._prechecked_keys[0] == salt:
+                        self.crypto_provider = (
+                            WrappedKeyProvider(salt, wrapped[0]) if wrapped is not None
+                            else AESGCMCryptoEnvelopeProvider(salt=salt)
+                        )
+                    if wrapped is not None:
+                        self._signing_key, self._digest_key, self._term_key = wrapped[1:]
+                    elif self._prechecked_keys is not None and self._prechecked_keys[0] == salt:
                         self._signing_key, self._digest_key, self._term_key = self._prechecked_keys[1]
                     else:
                         self._signing_key, self._digest_key, self._term_key = derive_vault_keys(passphrase, salt)
@@ -580,6 +590,7 @@ class SQLiteMemoryVault(
             # An erasure committed by an earlier process that died before its scrub finished is completed
             # here, before this open hands the vault to anyone (the debt is recorded with the delete).
             try:
+                self._finish_pending_rekey()
                 self._resume_owed_scrub()
             except BaseException:
                 self._conn.close()
@@ -799,9 +810,16 @@ class SQLiteMemoryVault(
             if passphrase and self._has_meta_key("kdf_salt"):
                 self._was_keyed = True
                 salt = bytes(self._meta("kdf_salt"))
+                wrapped = self._unwrapped_keys(passphrase, salt)  # a rekeyed vault: see the writable open
                 if crypto_provider is None:
-                    self.crypto_provider = AESGCMCryptoEnvelopeProvider(salt=salt)
-                self._signing_key, self._digest_key, self._term_key = derive_vault_keys(passphrase, salt)
+                    self.crypto_provider = (
+                        WrappedKeyProvider(salt, wrapped[0]) if wrapped is not None
+                        else AESGCMCryptoEnvelopeProvider(salt=salt)
+                    )
+                if wrapped is not None:
+                    self._signing_key, self._digest_key, self._term_key = wrapped[1:]
+                else:
+                    self._signing_key, self._digest_key, self._term_key = derive_vault_keys(passphrase, salt)
                 self._keyed = True
                 # Same order as the writable open (_vault_crypto.py): key check, then the edited-down
                 # integrity_format test, then the upgrade refusal; so an edited record or a wrong

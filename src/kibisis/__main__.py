@@ -303,6 +303,99 @@ def _mcp_http_token(args: argparse.Namespace) -> int:
     return 0
 
 
+def _spill_purge(args: argparse.Namespace) -> int:
+    """A person's command: nothing here reads the pattern, a value or a passphrase from the command
+    line, and none of them is printed."""
+    import getpass
+    import re
+
+    from . import keys
+
+    try:
+        require_terminal("spill-purge")
+    except NotInteractive as exc:
+        print(f"refused: {exc} (spill-purge is run by a person at a terminal)", file=sys.stderr)
+        return 3
+    if not (args.entry or args.value or args.pattern):
+        print("refused: name what to purge with --entry, --value or --pattern", file=sys.stderr)
+        return 2
+    keyfile = os.environ.get(keys.ENV_FILE) or None
+    if args.rekey and not keyfile and not args.new_keyfile:
+        print(
+            "refused: --rekey needs somewhere to put the new key. The vault's passphrase comes from "
+            f"{keys.ENV_VALUE}; add --new-keyfile PATH and point {keys.ENV_FILE} at it afterwards.",
+            file=sys.stderr,
+        )
+        return 2
+    try:
+        scope = validate_scope(args.scope) if args.scope is not None else resolve_scope()
+        vault = open_vault(args.db)
+    except (ConfigError, EncryptionRequiredError, ValueError, PermissionError) as exc:
+        print(f"refused: {cli_refusal_text(exc)}", file=sys.stderr)
+        return 2
+    pending: Optional[str] = None
+    try:
+        values = []
+        for number in range(args.value):
+            values.append(getpass.getpass(f"value {number + 1} of {args.value} (not shown, not stored): "))
+        pattern = getpass.getpass("pattern (not shown, not stored): ") if args.pattern else None
+        print(f"vault {vault.db_path}  incident {args.incident}", file=sys.stderr)
+        print(
+            "This deletes every copy of the matched values in every scope, blocks them from being written "
+            "again, and cannot be undone. Stop every other process that uses this vault first.",
+            file=sys.stderr,
+        )
+        if input("Type the incident id to continue: ").strip() != args.incident:
+            print("refused: incident id did not match; nothing was changed", file=sys.stderr)
+            return 2
+        new_passphrase = commit = source = None
+        if args.rekey:
+            if args.new_keyfile:
+                keys.generate_keyfile(args.new_keyfile)
+                new_passphrase = keys.resolve_passphrase(env={keys.ENV_FILE: args.new_keyfile})
+                source = "keyfile" if keyfile else "environment"
+            else:
+                pending, new_passphrase = keys.stage_keyfile_rotation(keyfile)
+                source = "keyfile"
+                commit = lambda: keys.commit_keyfile_rotation(keyfile)  # noqa: E731
+        author = re.sub(r"[^A-Za-z0-9._:@-]", "_", account_identity())[:128] or "operator"
+        record = vault.spill_purge(
+            incident_id=args.incident, author_id=author,
+            entries=[(category, key, scope) for category, key in (args.entry or [])],
+            values=values, pattern=pattern, new_passphrase=new_passphrase, passphrase_source=source,
+            commit_passphrase_source=commit, dense_caches=args.dense_cache or [],
+            evidence_path=args.evidence, origin="user",
+        )
+        pending = None
+    except (ValueError, PermissionError, OSError, KeyError) as exc:
+        print(f"refused: {cli_refusal_text(exc)}", file=sys.stderr)
+        return 2
+    finally:
+        if pending is not None:
+            # The purge stopped. If the page key had already changed, the pending key is the vault's key.
+            if vault.passphrase == new_passphrase:
+                keys.commit_keyfile_rotation(keyfile)
+            else:
+                keys.discard_keyfile_rotation(keyfile)
+        vault.close()
+    counts, check = record["counts"], record["after_check"]
+    print(
+        f"purged {counts['values']} value(s), {counts['entries_deleted']} entr(ies); "
+        f"after-check {'passed' if check['passed'] else 'DID NOT PASS'}; evidence written to {args.evidence}",
+        file=sys.stderr,
+    )
+    for item in record["outstanding"]:
+        print(f"outstanding: {item['code']}" + (f" ({item['count']})" if item["count"] is not None else ""),
+              file=sys.stderr)
+    if args.rekey and args.new_keyfile:
+        print(
+            f"The vault now opens with the key in {args.new_keyfile}. Set {keys.ENV_FILE} to it and remove "
+            "every copy of the old passphrase.",
+            file=sys.stderr,
+        )
+    return 0 if check["passed"] else 1
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m kibisis")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -425,6 +518,37 @@ def main(argv: list[str] | None = None) -> int:
     t = sub.add_parser("mcp-http-token", help="print a new member token and its members.json line")
     t.add_argument("name", help="member name (lowercase)")
     t.set_defaults(func=_mcp_http_token)
+
+    sp = sub.add_parser(
+        "spill-purge",
+        help="remove values from every store in the vault file and write an evidence record (a person runs it)",
+    )
+    sp.add_argument("--db", default=None, help="vault file (default: the configured vault)")
+    sp.add_argument("--incident", required=True, help="incident id: letters, digits, '.', '_' or '-'")
+    sp.add_argument("--scope", default=None, help="scope of the --entry names (default: the configured scope)")
+    sp.add_argument(
+        "--entry", nargs=2, action="append", metavar=("CATEGORY", "KEY"),
+        help="purge the value this entry holds, wherever it is stored; repeatable",
+    )
+    sp.add_argument("--value", type=int, default=0, metavar="N", help="prompt for N values to purge (not echoed)")
+    sp.add_argument(
+        "--pattern", action="store_true",
+        help="prompt for a search pattern (not echoed); every entry that contains it is purged",
+    )
+    sp.add_argument(
+        "--rekey", action="store_true",
+        help="rotate the page key after the scrub; the key file is updated once the vault is under the new key",
+    )
+    sp.add_argument(
+        "--new-keyfile", default=None, metavar="PATH",
+        help="with --rekey: write the new key to a new key file at PATH instead of updating the current one",
+    )
+    sp.add_argument(
+        "--dense-cache", action="append", metavar="PATH",
+        help="a dense vector cache file to remove the values' vectors from; repeatable",
+    )
+    sp.add_argument("--evidence", required=True, metavar="PATH", help="where to write the evidence record (JSON)")
+    sp.set_defaults(func=_spill_purge)
 
     args = parser.parse_args(argv)
     return int(args.func(args))
