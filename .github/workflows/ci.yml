@@ -51,6 +51,12 @@ jobs:
       - name: Cargo check on MSRV
         run: cargo check --verbose
 
+      - name: Cargo check on MSRV with the fips feature
+        run: |
+          sudo -S -p '' apt-get update
+          sudo -S -p '' apt-get install -y --no-install-recommends libssl-dev pkg-config
+          cargo check --locked --features fips --verbose
+
   test-rust-miri:
     name: Rust Miri (Undefined Behavior Check)
     runs-on: ubuntu-latest
@@ -172,7 +178,9 @@ jobs:
           SO=$(ls "$DIR"/*.so)
           readelf -d "$SO" | grep NEEDED
           readelf -d "$SO" | grep -q 'NEEDED.*libcrypto\.so\.3'
-          if nm -D --defined-only "$SO" | grep -q ' EVP_'; then echo "OpenSSL is compiled into the extension"; exit 1; fi
+          # The EVP functions have to be imports, resolved from the shared library at run time. An
+          # extension with OpenSSL compiled in defines them itself and imports none.
+          nm -D --undefined-only "$SO" | grep -q ' EVP_MAC_init'
           if ls "$DIR"/../kibisis_native.libs 2>/dev/null; then echo "a library was copied into the wheel"; exit 1; fi
           ldd "$SO" | grep libcrypto
 

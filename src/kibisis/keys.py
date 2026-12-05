@@ -13,14 +13,18 @@ from . import _atomic
 from . import fips as _fips
 
 
-def _new_key() -> str:
-    """A new random vault key: 32 random bytes as URL-safe text. With ``KIBISIS_REQUIRE_FIPS`` set the
-    bytes come from OpenSSL's random generator instead of the operating system's."""
-    if _fips.required():
+def _new_key(require_fips: Optional[bool] = None) -> str:
+    """A new random vault key: 32 random bytes as URL-safe text. With FIPS required
+    (``require_fips=True``, or ``None`` and ``KIBISIS_REQUIRE_FIPS`` set) the process is checked
+    first (:func:`kibisis.fips.check`, which raises ``FipsRequiredError``) and the bytes come from
+    OpenSSL's random generator instead of the operating system's."""
+    if _fips.required(require_fips):
         import base64
 
+        _fips.check()
         return base64.urlsafe_b64encode(_fips.random_bytes(32)).rstrip(b"=").decode("ascii")
     return secrets.token_urlsafe(32)
+
 
 MIN_PASSPHRASE_LENGTH = 12
 ENV_FILE = "KIBISIS_PASSPHRASE_FILE"
@@ -121,18 +125,20 @@ def _fsync_dir(directory: str) -> None:
 ROTATION_SUFFIX = ".next"
 
 
-def stage_keyfile_rotation(path: str) -> tuple[str, str]:
+def stage_keyfile_rotation(path: str, *, require_fips: Optional[bool] = None) -> tuple[str, str]:
     """Write a new random key beside the key file ``path`` (as ``path + ".next"``, mode 0600) and
     return ``(pending path, new key)``. The key file itself is not touched until
     :func:`commit_keyfile_rotation`, so every open before the vault is rekeyed still reads the old key.
 
     Refuses (``FileExistsError``) when a pending key is already there: an earlier rotation did not
     finish, and the vault may already be under that key. Commit it or discard it first.
+
+    ``require_fips``: as for :func:`generate_keyfile`.
     """
     if not os.path.isfile(path):
         raise FileNotFoundError(errno.ENOENT, "No key file", path)
     pending = path + ROTATION_SUFFIX
-    key = _new_key()
+    key = _new_key(require_fips)
     fd = os.open(pending, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
     try:
         view = memoryview((key + "\n").encode("utf-8"))
@@ -181,19 +187,22 @@ def discard_keyfile_rotation(path: str) -> None:
         pass
 
 
-def generate_keyfile(path: str) -> None:
+def generate_keyfile(path: str, *, require_fips: Optional[bool] = None) -> None:
     """Create a new 256-bit random key file with mode 0600. Refuses to overwrite.
 
     The key is written and fsynced under a temporary name beside ``path`` and then linked into place
     in one step that fails when ``path`` exists, so ``path`` never exists without its whole key. The
     run holds a lock on the temp until it has removed it. A run killed part way leaves at most that
     temp, and the next run for ``path`` removes it first, before it checks for (and refuses) an
-    existing key, so a temp that is a second name of the installed key does not survive either."""
+    existing key, so a temp that is a second name of the installed key does not survive either.
+
+    ``require_fips`` (``None`` reads ``KIBISIS_REQUIRE_FIPS``): the process is checked before
+    anything is written, and the key's bytes come from OpenSSL's random generator."""
+    key = (_new_key(require_fips) + "\n").encode("utf-8")  # first: a refused process writes nothing
     directory = os.path.dirname(path) or "."
     _sweep_stale_temps(path)
     if os.path.lexists(path):
         raise FileExistsError(errno.EEXIST, "File exists", path)
-    key = (_new_key() + "\n").encode("utf-8")
     temp, fd = _atomic.create_unique(
         lambda: os.path.join(directory, f"{_temp_prefix(path)}{os.getpid()}-{secrets.token_hex(4)}")
     )
@@ -238,6 +247,12 @@ def main(argv: Optional[list] = None) -> int:
         print("usage: kibisis-keygen PATH   (creates a new key file; refuses to overwrite)", file=sys.stderr)
         return 2
     path = os.path.abspath(os.path.expanduser(args[0]))
+    if _fips.required():
+        try:
+            _fips.check()  # before the directory is made
+        except _fips.FipsRequiredError as refused:
+            print(f"kibisis-keygen: {refused}", file=sys.stderr)
+            return 2
     os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
     try:
         generate_keyfile(path)

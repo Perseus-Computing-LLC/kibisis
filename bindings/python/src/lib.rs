@@ -8,6 +8,7 @@
 //! No call here can panic into Python: a bad `ttl_seconds` is a `ValueError`, and the coordinator sits
 //! behind a mutex, so concurrent calls on one `FileLeaseCoordinator` from several threads wait their turn
 //! instead of failing with "Already borrowed".
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -109,6 +110,26 @@ impl PyLease {
     }
 }
 
+/// Set once the backend has computed a SHA-256 known answer in this process.
+static BACKEND_READY: AtomicBool = AtomicBool::new(false);
+
+/// Raises `RuntimeError` when the backend cannot hash. Hashing in the crate is infallible and
+/// panics when OpenSSL has no SHA-256 to offer (`fips` build, for example `fips=yes` with the
+/// FIPS provider not loaded); the functions here that hash call this first. A pass is remembered,
+/// a failure is asked again on the next call.
+fn backend_ready() -> PyResult<()> {
+    if BACKEND_READY.load(Ordering::Relaxed) {
+        return Ok(());
+    }
+    kibisis::backend::self_check().map_err(|e| {
+        PyRuntimeError::new_err(format!(
+            "the cryptographic backend cannot compute SHA-256: {e}"
+        ))
+    })?;
+    BACKEND_READY.store(true, Ordering::Relaxed);
+    Ok(())
+}
+
 /// File-backed lease coordinator: `FileLeaseCoordinator(dir)`.
 ///
 /// Every method takes `&self` and locks the inner coordinator for the call, outside the GIL, so threads
@@ -131,6 +152,7 @@ impl PyFileLeaseCoordinator {
 impl PyFileLeaseCoordinator {
     #[new]
     fn new(dir: String) -> PyResult<Self> {
+        backend_ready()?; // lock file names are SHA-256 digests
         Inner::new(&dir)
             .map(|inner| Self {
                 inner: Mutex::new(inner),
@@ -264,6 +286,7 @@ fn verify_chain(
     signing_key: &[u8],
     head_required: bool,
 ) -> PyResult<Option<String>> {
+    backend_ready()?;
     let mut rows = Vec::new();
     for row in events.try_iter()? {
         rows.push(audit_event_from_py(&row?)?);
@@ -299,8 +322,9 @@ fn event_hash_v3(
     prev_hash: &str,
     author_id: Option<&str>,
     metadata_json: Option<&str>,
-) -> String {
-    journal::event_hash_v3(&EventFields {
+) -> PyResult<String> {
+    backend_ready()?;
+    Ok(journal::event_hash_v3(&EventFields {
         sequence,
         timestamp,
         action,
@@ -311,7 +335,7 @@ fn event_hash_v3(
         prev_hash,
         author_id,
         metadata_json,
-    })
+    }))
 }
 
 /// Version-1 head MAC (see `kibisis::journal::head_mac_v1`).
@@ -376,8 +400,9 @@ fn crypto_backend(py: Python<'_>) -> PyResult<Bound<'_, PyDict>> {
 /// SHA-256 hex of the canonical metadata JSON (`{}` for none).
 #[pyfunction]
 #[pyo3(signature = (metadata_json=None))]
-fn metadata_digest(metadata_json: Option<&str>) -> String {
-    journal::metadata_digest(metadata_json)
+fn metadata_digest(metadata_json: Option<&str>) -> PyResult<String> {
+    backend_ready()?;
+    Ok(journal::metadata_digest(metadata_json))
 }
 
 /// Version of the kibisis crate this extension was built from.

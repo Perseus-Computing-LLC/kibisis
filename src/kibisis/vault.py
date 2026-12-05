@@ -381,8 +381,9 @@ class SQLiteMemoryVault(
         self._require_fips = _fips.required(require_fips)
         if self._require_fips:
             _fips.check()  # before anything touches the file
+            # The exact class: a subclass can replace encrypt() and seal with a nonce of its own.
             if crypto_provider is not None and not (
-                isinstance(crypto_provider, AESGCMCryptoEnvelopeProvider)
+                type(crypto_provider) is AESGCMCryptoEnvelopeProvider
                 and getattr(crypto_provider, "_require_fips", False)
             ):
                 raise _fips.FipsRequiredError(
@@ -543,6 +544,12 @@ class SQLiteMemoryVault(
             try:
                 self._refuse_keyed_records_without_salt()
                 self._refuse_unadopted_keyless_rows()
+                # With FIPS required, a vault that already has a salt and was not created with FIPS
+                # required is refused here, for the same reason: before _init_schema, so a file
+                # with an older schema is not brought up to this one and then refused, and before
+                # the a5 check below derives anything from the passphrase.
+                if self._require_fips and self._has_meta_key("kdf_salt"):
+                    self._refuse_subkeys_outside_fips()
                 prechecked = self._refuse_unless_genuine_a5(passphrase)
             except BaseException:
                 self._conn.close()
@@ -749,14 +756,16 @@ class SQLiteMemoryVault(
                 return salt, keys
             if int(meta.get("integrity_format") or 0) >= 2:
                 raise VaultIntegrityError(f"{path}: the vault is keyed but has no key check; refusing to open")
-            if not SQLiteMemoryVault._plain_file_opens_under(conn, passphrase, salt):
+            if not SQLiteMemoryVault._plain_file_opens_under(conn, passphrase, salt, require_fips=require_fips):
                 raise ValueError("Failed to authenticate or decrypt vault database with provided passphrase")
             return salt, keys
         finally:
             conn.close()
 
     @staticmethod
-    def _plain_file_opens_under(conn: sqlite3.Connection, passphrase: str, salt: bytes) -> bool:
+    def _plain_file_opens_under(
+        conn: sqlite3.Connection, passphrase: str, salt: bytes, *, require_fips: bool = False
+    ) -> bool:
         """Whether a format 1 file's entries authenticate ``passphrase``: at least one sealed entry opens
         under keys derived from ``salt`` (its binding honoured when it has one), or, when no entry is
         sealed, at least one format 1 signature verifies under the passphrase's legacy signing key. A
@@ -769,7 +778,8 @@ class SQLiteMemoryVault(
             return True  # not a vault yet
         sealed = [r for r in rows if r["is_encrypted"] == 1]
         if sealed:
-            provider = AESGCMCryptoEnvelopeProvider(salt=salt)
+            # The vault's own decision, not the environment's: this only opens entries.
+            provider = AESGCMCryptoEnvelopeProvider(salt=salt, require_fips=require_fips)
             for r in sealed:
                 try:
                     envelope = EncryptedEnvelope.model_validate_json(r["encrypted_envelope_json"] or "")

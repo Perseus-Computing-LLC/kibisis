@@ -30,7 +30,7 @@ separate library with its own build), and it does not make this package a valida
 from __future__ import annotations
 
 import os
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 REQUIRE_FIPS_ENV = "KIBISIS_REQUIRE_FIPS"
 _OFF = ("", "0", "false", "no", "off")
@@ -66,12 +66,18 @@ class FipsRequiredError(RuntimeError):
     """FIPS was required and this process, this passphrase or this vault does not meet it."""
 
 
-def required(flag: Optional[bool] = None) -> bool:
+def required(flag: Optional[bool] = None, env: Optional[Mapping[str, str]] = None) -> bool:
     """Whether FIPS was asked for. An explicit ``True``/``False`` wins; ``None`` reads
     ``KIBISIS_REQUIRE_FIPS``, where anything but an empty value, ``0``, ``false``, ``no`` or ``off``
-    asks for it (so a value this code does not recognise turns the requirement on, not off)."""
+    asks for it (so a value this code does not recognise turns the requirement on, not off).
+
+    ``env`` is a caller's settings mapping (``config.open_vault(env=...)``). When it carries the
+    variable, its value decides. When it does not, the process environment still decides: a mapping
+    that leaves the variable out does not switch off a requirement set for the whole process."""
     if flag is not None:
         return bool(flag)
+    if env is not None and REQUIRE_FIPS_ENV in env:
+        return str(env[REQUIRE_FIPS_ENV]).strip().lower() not in _OFF
     return os.environ.get(REQUIRE_FIPS_ENV, "").strip().lower() not in _OFF
 
 

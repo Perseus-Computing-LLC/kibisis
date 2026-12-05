@@ -179,6 +179,10 @@ mod imp {
         Ok(super::hmac_sha256_rust(key, message))
     }
 
+    pub fn self_check() -> Result<(), BackendError> {
+        Ok(())
+    }
+
     pub fn info() -> CryptoBackendInfo {
         CryptoBackendInfo {
             name: "rust",
@@ -196,9 +200,34 @@ mod imp {
     use std::ffi::CStr;
     use std::os::raw::c_char;
 
+    /// SHA-256("abc"), FIPS 180-4 appendix B.1.
+    const SHA256_ABC: [u8; 32] = [
+        0xba, 0x78, 0x16, 0xbf, 0x8f, 0x01, 0xcf, 0xea, 0x41, 0x41, 0x40, 0xde, 0x5d, 0xae, 0x22,
+        0x23, 0xb0, 0x03, 0x61, 0xa3, 0x96, 0x17, 0x7a, 0x9c, 0xb4, 0x10, 0xff, 0x61, 0xf2, 0x00,
+        0x15, 0xad,
+    ];
+
+    pub fn self_check() -> Result<(), BackendError> {
+        let digest = hash(MessageDigest::sha256(), b"abc").map_err(|e| {
+            BackendError(format!(
+                "no loaded OpenSSL provider offers SHA-256 under the default properties: {e}"
+            ))
+        })?;
+        if digest[..] != SHA256_ABC {
+            return Err(BackendError(
+                "OpenSSL returned a wrong SHA-256 digest for a known input".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
     /// SHA-256 through `EVP_Digest`. The EVP interface is the one that reaches a provider;
     /// OpenSSL's older `SHA256_*` functions compute the digest in `libcrypto` itself and would
     /// bypass a FIPS provider, so they are not used.
+    ///
+    /// Panics when no loaded provider offers SHA-256 under OpenSSL's default properties (for
+    /// example `fips=yes` with the FIPS provider not loaded); [`super::self_check`] reports that
+    /// state as an error.
     pub fn sha256(input: &[u8]) -> [u8; 32] {
         let digest = hash(MessageDigest::sha256(), input)
             .unwrap_or_else(|e| panic!("OpenSSL offers no SHA-256 to this process: {e}"));
@@ -521,6 +550,15 @@ pub fn info() -> CryptoBackendInfo {
     imp::info()
 }
 
+/// Whether the backend can hash at all. Always `Ok` in the default build. In the `fips` build
+/// it computes one SHA-256 known answer through OpenSSL and returns an error when no loaded
+/// provider offers SHA-256 under the default properties, or when the answer is wrong. Hashing
+/// is infallible in this crate's API and panics in that state, so the Python extension calls
+/// this before it hashes.
+pub fn self_check() -> Result<(), BackendError> {
+    imp::self_check()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -538,6 +576,11 @@ mod tests {
     /// The compiled backend and the crate's own implementation agree on inputs around every
     /// block boundary. In the default build the two are the same function; in the `fips` build
     /// this compares OpenSSL with it.
+    #[test]
+    fn self_check_passes_where_sha256_is_offered() {
+        assert_eq!(self_check(), Ok(()));
+    }
+
     #[test]
     fn backend_sha256_matches_the_crates_own() {
         let data: Vec<u8> = (0..300u32)

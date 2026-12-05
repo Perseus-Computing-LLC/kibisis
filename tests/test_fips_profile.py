@@ -482,3 +482,224 @@ def test_with_sqlcipher_a_rekeyed_vault_from_before_is_still_refused(tmp_path, f
     v = SQLiteMemoryVault(str(path), passphrase=new_pass, auto_gate=False)
     assert v.get("decision", "a").content == "value of A"
     v.close()
+
+
+# ---------------------------------------------------------------------------------------------
+# Found in review
+
+
+def _drop_index(path, passphrase=None):
+    """Make ``path`` look like a file from before ``idx_entities_supersedes`` existed. Returns a
+    function that counts the index in the file."""
+    module = sqlite3
+    if passphrase is not None:
+        import sqlcipher3 as module
+
+    def connect():
+        conn = module.connect(str(path))
+        if passphrase is not None:
+            conn.execute("PRAGMA key = '%s'" % passphrase.replace("'", "''"))
+        return conn
+
+    conn = connect()
+    conn.execute("DROP INDEX idx_entities_supersedes")
+    conn.commit()
+    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    conn.close()
+
+    def index_there():
+        conn = connect()
+        try:
+            return conn.execute(
+                "SELECT count(*) FROM sqlite_master WHERE name = 'idx_entities_supersedes'"
+            ).fetchone()[0]
+        finally:
+            conn.close()
+
+    return index_there
+
+
+def test_a_refused_vault_with_an_older_schema_is_not_brought_up_to_this_one(tmp_path, plain_file, fips_host):
+    """The refusal comes before the schema changes an open makes to an older file."""
+    path = tmp_path / "older.sqlite"
+    _make(path).close()
+    index_there = _drop_index(path)
+    before = path.read_bytes()
+    assert index_there() == 0
+    with pytest.raises(fips.FipsRequiredError, match="was not created with FIPS required"):
+        SQLiteMemoryVault(str(path), passphrase=PASS, auto_gate=False, require_fips=True)
+    assert index_there() == 0
+    assert path.read_bytes() == before
+    # Control: without the requirement the same open does add the index, so the check above
+    # would have seen a schema change made by the refused open.
+    SQLiteMemoryVault(str(path), passphrase=PASS, auto_gate=False).close()
+    assert index_there() == 1
+
+
+def test_with_sqlcipher_a_refused_vault_with_an_older_schema_is_not_brought_up_to_this_one(tmp_path, fips_host):
+    pytest.importorskip("sqlcipher3")
+    if not vault_module._sqlcipher_available():
+        pytest.skip("sqlcipher3 is not usable here")
+    path = tmp_path / "older.sqlite"
+    _make(path).close()
+    index_there = _drop_index(path, PASS)
+    assert index_there() == 0
+    with pytest.raises(fips.FipsRequiredError, match="was not created with FIPS required"):
+        SQLiteMemoryVault(str(path), passphrase=PASS, auto_gate=False, require_fips=True)
+    assert index_there() == 0
+    SQLiteMemoryVault(str(path), passphrase=PASS, auto_gate=False).close()  # control
+    assert index_there() == 1
+
+
+def test_open_vault_reads_the_requirement_from_the_callers_mapping(tmp_path, plain_file, monkeypatch):
+    from kibisis.config import open_vault
+
+    if fips.failures() == []:
+        pytest.skip("this process is in FIPS mode")
+    keyfile = tmp_path / "key"
+    keys.generate_keyfile(str(keyfile))
+    settings = {keys.ENV_FILE: str(keyfile), "KIBISIS_ALLOW_PLAINTEXT": "1"}
+
+    # In the mapping: refused, and nothing is made, not even the vault's directory.
+    path = tmp_path / "made-by-open" / "v.sqlite"
+    with pytest.raises(fips.FipsRequiredError):
+        open_vault(str(path), env={**settings, fips.REQUIRE_FIPS_ENV: "1"})
+    assert not path.parent.exists()
+
+    # Only in the process environment: a mapping that leaves it out does not turn it off.
+    monkeypatch.setenv(fips.REQUIRE_FIPS_ENV, "1")
+    with pytest.raises(fips.FipsRequiredError):
+        open_vault(str(path), env=settings)
+    assert not path.parent.exists()
+
+    # The mapping's own value wins over the process environment, as an explicit argument does.
+    v = open_vault(str(tmp_path / "v.sqlite"), env={**settings, fips.REQUIRE_FIPS_ENV: "0"})
+    assert v._require_fips is False
+    v.close()
+
+
+def test_open_vault_passes_the_requirement_on_to_the_vault(tmp_path, plain_file, fips_host):
+    from kibisis.config import open_vault
+
+    keyfile = tmp_path / "key"
+    keys.generate_keyfile(str(keyfile))
+    settings = {keys.ENV_FILE: str(keyfile), "KIBISIS_ALLOW_PLAINTEXT": "1", fips.REQUIRE_FIPS_ENV: "1"}
+    path = tmp_path / "v.sqlite"
+    v = open_vault(str(path), env=settings)
+    assert v._require_fips is True
+    v.close()
+    assert _meta(path, fips.SUBKEY_KDF_META) == fips.SUBKEY_PBKDF2_SEGMENTS.encode("ascii")
+    v = open_vault(str(path), env=settings, read_only=True)
+    assert v._require_fips is True
+    v.close()
+
+
+def test_a_key_file_or_token_is_not_made_in_a_process_that_fails_the_check(tmp_path, monkeypatch):
+    from kibisis.mcp_http import new_token
+
+    if fips.failures() == []:
+        pytest.skip("this process is in FIPS mode")
+    by_argument = tmp_path / "by-argument"
+    with pytest.raises(fips.FipsRequiredError):
+        keys.generate_keyfile(str(by_argument), require_fips=True)
+    with pytest.raises(fips.FipsRequiredError):
+        new_token(require_fips=True)
+    monkeypatch.setenv(fips.REQUIRE_FIPS_ENV, "1")
+    by_variable = tmp_path / "by-variable"
+    with pytest.raises(fips.FipsRequiredError):
+        keys.generate_keyfile(str(by_variable))
+    with pytest.raises(fips.FipsRequiredError):
+        new_token()
+    in_new_dir = tmp_path / "new-dir" / "key"
+    assert keys.main([str(in_new_dir)]) == 2
+    assert sorted(p.name for p in tmp_path.iterdir()) == []  # no key, no temp file, no directory
+    # Control: an explicit False wins over the variable, and the key is written.
+    keys.generate_keyfile(str(by_argument), require_fips=False)
+    assert len(by_argument.read_text().strip()) == 43
+
+
+def test_a_key_file_asked_for_by_argument_uses_the_openssl_generator(tmp_path, fips_host):
+    from kibisis.mcp_http import new_token
+
+    path = tmp_path / "key"
+    keys.generate_keyfile(str(path), require_fips=True)
+    assert fips_host["random_bytes"] == [32]
+    keys.stage_keyfile_rotation(str(path), require_fips=True)
+    new_token(require_fips=True)
+    assert fips_host["random_bytes"] == [32, 32, 32]
+    keys.generate_keyfile(str(tmp_path / "other"))  # control: not asked for, not used
+    assert fips_host["random_bytes"] == [32, 32, 32]
+
+
+def test_a_subclass_of_the_built_in_provider_is_refused(tmp_path, plain_file, fips_host):
+    class Mine(AESGCMCryptoEnvelopeProvider):
+        def encrypt(self, plaintext, passphrase, aad=None):
+            raise AssertionError("a subclass must not get to seal")
+
+    with pytest.raises(fips.FipsRequiredError, match="caller-supplied crypto provider"):
+        SQLiteMemoryVault(str(tmp_path / "a.sqlite"), passphrase=PASS, auto_gate=False, require_fips=True,
+                          crypto_provider=Mine(require_fips=True))
+    assert not (tmp_path / "a.sqlite").exists()
+    # Control: the built-in class itself, created with the requirement on, is accepted.
+    v = SQLiteMemoryVault(str(tmp_path / "b.sqlite"), passphrase=PASS, auto_gate=False, require_fips=True,
+                          crypto_provider=AESGCMCryptoEnvelopeProvider(require_fips=True))
+    v.remember("decision", "a", "value of A", origin="user")
+    assert fips_host["seal"] >= 1
+    v.close()
+
+
+@pytest.mark.parametrize("required", [False, True])
+@pytest.mark.parametrize("short", ["seven77", "eleven11111"])
+def test_with_sqlcipher_rekey_refuses_a_passphrase_the_next_open_would_refuse_before_stretching_it(
+    tmp_path, fips_host, monkeypatch, required, short
+):
+    pytest.importorskip("sqlcipher3")
+    if not vault_module._sqlcipher_available():
+        pytest.skip("sqlcipher3 is not usable here")
+    import kibisis.crypto as crypto_module
+
+    path = tmp_path / "v.sqlite"
+    v = _make(path, require_fips=required)
+    real = crypto_module.PBKDF2HMAC
+    stretched = []
+
+    class Recording:
+        def __init__(self, **kwargs):
+            self._inner = real(**kwargs)
+
+        def derive(self, password):
+            stretched.append(bytes(password))
+            return self._inner.derive(password)
+
+    monkeypatch.setattr(crypto_module, "PBKDF2HMAC", Recording)
+    with pytest.raises(ValueError, match="at least 12 characters"):
+        v.rekey(short, author_id="operator-1", origin="user")
+    assert short.encode() not in stretched
+    # Control: the recorder does see a passphrase that rekey accepts.
+    longer = "second fips profile passphrase (test only)"
+    v.rekey(longer, author_id="operator-1", origin="user")
+    assert longer.encode() in stretched
+    monkeypatch.setattr(crypto_module, "PBKDF2HMAC", real)
+    v.close()
+    v = SQLiteMemoryVault(str(path), passphrase=longer, auto_gate=False, require_fips=required)
+    assert v.get("decision", "a").content == "value of A"
+    v.close()
+
+
+def test_the_plain_file_check_follows_the_vaults_decision_and_not_the_environment(tmp_path, plain_file, monkeypatch):
+    if fips.failures() == []:
+        pytest.skip("this process is in FIPS mode")
+    path = tmp_path / "v.sqlite"
+    _make(path).close()
+    monkeypatch.setenv(fips.REQUIRE_FIPS_ENV, "1")
+    v = SQLiteMemoryVault(str(path), passphrase=PASS, auto_gate=False, require_fips=False)
+    assert v.get("decision", "a").content == "value of A"
+    v.close()
+    with pytest.raises(fips.FipsRequiredError):  # control: the variable alone still refuses
+        SQLiteMemoryVault(str(path), passphrase=PASS, auto_gate=False)
+
+
+def test_the_extension_checks_that_it_can_hash_before_it_hashes():
+    """``backend::self_check`` runs before these; where SHA-256 is offered they return as before."""
+    assert kibisis_native.metadata_digest(None) == hashlib.sha256(b"{}").hexdigest()
+    assert len(kibisis_native.event_hash_v3(1, 1.0, "put", "c", "k", "s", "0" * 64, "0" * 64)) == 64

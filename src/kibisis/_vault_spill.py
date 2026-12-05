@@ -36,6 +36,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from . import fips as _fips
 from .crypto import AESGCMCryptoEnvelopeProvider
+from .keys import MIN_PASSPHRASE_LENGTH
 
 KEY_WRAP = "key_wrap"
 KEY_WRAP_PENDING = "key_wrap_pending"
@@ -241,6 +242,12 @@ class SpillPurgeMixin:
             raise ValueError("rekey cannot carry the keys of a caller-supplied crypto provider")
         if not isinstance(new_passphrase, str) or not new_passphrase.strip():
             raise ValueError("the new passphrase must be a non-empty string")
+        # The rules an open applies, in the same order, and before anything is stretched: a
+        # passphrase the next open would refuse must not become the vault's passphrase.
+        if len(new_passphrase) < MIN_PASSPHRASE_LENGTH:
+            raise ValueError(f"passphrase must be at least {MIN_PASSPHRASE_LENGTH} characters")
+        if getattr(self, "_require_fips", False):
+            _fips.check_passphrase(new_passphrase)
         if hmac.compare_digest(new_passphrase.encode("utf-8"), self.passphrase.encode("utf-8")):
             raise ValueError("the new passphrase is the current one")
         if self._conn.in_transaction:
