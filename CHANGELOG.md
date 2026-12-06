@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.0-alpha.22] - 2026-12-06
+
+### Fixed
+- **The HTTP servers free their in-flight slot before they write the response (#59).** `kibisis-mcp-http`
+  (`src/kibisis/mcp_http.py`) and the AML adapter (`src/kibisis/aml_adapter.py`) held the slot until the
+  response had been sent. With `max_inflight=1`, a client that read a
+  complete response and sent its next request at once could reach the server before the slot was free and
+  get `503 server busy`. The slot is now released first. A regression test checks that the slot is free
+  when the first byte of a 400 and of a 200 reply is written.
+
+### Changed
+- **Tests run on SQLite 3.34 and without `git`.** `tests/test_review4_r3fixes.py` used
+  `ALTER TABLE ... DROP COLUMN`, which needs SQLite 3.35; it now rebuilds the table, so its 32 migration
+  and discriminator tests run on the SQLite 3.34.1 that UBI 9 ships. The tests in
+  `tests/test_scope_resolution_kj.py` and `tests/test_review_a1_config.py` that call `git` are skipped
+  where `git` is not installed. No library code changed for either.
+
 ## [0.1.0-alpha.21] - 2026-12-06
 
 ### Fixed
