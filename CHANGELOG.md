@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.0-alpha.20] - 2026-12-06
+
 ### Added
 - **Opt-in `fips` Cargo feature and `require_fips`.** With `--features fips`, `kibisis_native` and the Rust
   crate do SHA-256 and HMAC-SHA256 through the system OpenSSL 3 `libcrypto`, linked dynamically (never

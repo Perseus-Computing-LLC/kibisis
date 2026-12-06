@@ -13,11 +13,11 @@ Give Claude Code (or Codex, OpenCode, or any stdio MCP client) local, encrypted,
 
 ## Step 1: Generate a local vault key (once)
 
-Using `uvx` (no permanent virtualenv needed) or a local `pip install kibisis==0.1.0a19` (prebuilt native wheels cover Linux `x86_64`, Linux `aarch64`, macOS `universal2`, and Windows `x86_64`):
+Using `uvx` (no permanent virtualenv needed) or a local `pip install kibisis==0.1.0a20` (prebuilt native wheels cover Linux `x86_64`, Linux `aarch64`, macOS `universal2`, and Windows `x86_64`):
 
 ```bash
 mkdir -p ~/.config/kibisis
-uvx --from kibisis==0.1.0a19 kibisis-keygen ~/.config/kibisis/kibisis.key
+uvx --from kibisis==0.1.0a20 kibisis-keygen ~/.config/kibisis/kibisis.key
 ```
 
 This creates a mode `0600` random key file. Keep it out of git.
@@ -32,7 +32,7 @@ This creates a mode `0600` random key file. Keep it out of git.
 claude mcp add --transport stdio kibisis \
   -e KIBISIS_PASSPHRASE_FILE="$HOME/.config/kibisis/kibisis.key" \
   -e KIBISIS_VERIFICATION_QUORUM=1 \
-  -- uvx --from kibisis==0.1.0a19 kibisis-mcp
+  -- uvx --from kibisis==0.1.0a20 kibisis-mcp
 ```
 
 *Notes:*
@@ -48,7 +48,7 @@ Check this into a project (it contains only the key file path, never the key its
   "mcpServers": {
     "kibisis": {
       "command": "uvx",
-      "args": ["--from", "kibisis==0.1.0a19", "kibisis-mcp"],
+      "args": ["--from", "kibisis==0.1.0a20", "kibisis-mcp"],
       "env": {
         "KIBISIS_PASSPHRASE_FILE": "${HOME}/.config/kibisis/kibisis.key",
         "KIBISIS_VERIFICATION_QUORUM": "1"
@@ -83,17 +83,17 @@ export KIBISIS_PASSPHRASE_FILE=~/.config/kibisis/kibisis.key
 export KIBISIS_VERIFICATION_QUORUM=1
 
 # List unreviewed candidates written by Claude Code
-uvx --from kibisis==0.1.0a19 kibisis-review list
+uvx --from kibisis==0.1.0a20 kibisis-review list
 
 # Promote a keeper to verified (Claude can no longer delete it via MCP)
-uvx --from kibisis==0.1.0a19 kibisis-review approve convention deploy_day
+uvx --from kibisis==0.1.0a20 kibisis-review approve convention deploy_day
 
 # Or permanently tombstone something wrong
-uvx --from kibisis==0.1.0a19 kibisis-review reject convention deploy_day
+uvx --from kibisis==0.1.0a20 kibisis-review reject convention deploy_day
 ```
 
 ---
 
 ## Using the same vault from Codex, OpenCode, or another MCP client
 
-Point any stdio MCP client at the same `uvx --from kibisis==0.1.0a19 kibisis-mcp` command with `KIBISIS_PASSPHRASE_FILE`. SQLCipher and SQLite WAL serialize writes safely across local processes on the same machine (`kibisis-mcp` does not open a fencing lease coordinator; `FileLeaseCoordinator` is an explicit library API), and `kibisis_health` reports which client harness connected via MCP `initialize`.
+Point any stdio MCP client at the same `uvx --from kibisis==0.1.0a20 kibisis-mcp` command with `KIBISIS_PASSPHRASE_FILE`. SQLCipher and SQLite WAL serialize writes safely across local processes on the same machine (`kibisis-mcp` does not open a fencing lease coordinator; `FileLeaseCoordinator` is an explicit library API), and `kibisis_health` reports which client harness connected via MCP `initialize`.

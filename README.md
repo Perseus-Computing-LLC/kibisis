@@ -26,17 +26,17 @@ An agent that runs for hours learns things worth keeping: decisions, preferences
 
 ## Install
 
-This README describes 0.1.0-alpha.19 (0.1.0a19 on PyPI). It is a pre-release, so name the version.
+This README describes 0.1.0-alpha.20 (0.1.0a20 on PyPI). It is a pre-release, so name the version.
 
 ```toml
 # Rust: Cargo.toml
 [dependencies]
-kibisis = "0.1.0-alpha.19"
+kibisis = "0.1.0-alpha.20"
 ```
 
 ```bash
 # Python
-pip install kibisis==0.1.0a19
+pip install kibisis==0.1.0a20
 ```
 
 ## Quickstart
@@ -79,12 +79,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ```bash
 mkdir -p ~/.config/kibisis
-uvx --from kibisis==0.1.0a19 kibisis-keygen ~/.config/kibisis/kibisis.key
+uvx --from kibisis==0.1.0a20 kibisis-keygen ~/.config/kibisis/kibisis.key
 
 claude mcp add --transport stdio kibisis \
   -e KIBISIS_PASSPHRASE_FILE="$HOME/.config/kibisis/kibisis.key" \
   -e KIBISIS_VERIFICATION_QUORUM=1 \
-  -- uvx --from kibisis==0.1.0a19 kibisis-mcp
+  -- uvx --from kibisis==0.1.0a20 kibisis-mcp
 ```
 
 Full walkthrough (including `.mcp.json`, verification prompts, and Codex/OpenCode): [docs/claude-code.md](docs/claude-code.md).
