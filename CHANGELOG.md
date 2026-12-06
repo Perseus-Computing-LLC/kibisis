@@ -23,7 +23,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `migrate` event to the journal of a vault that held nothing before it. The record this open wrote is
   now left out: a new vault has no `migrate` event with the requirement as without it, and the event for
   a keyless file that really is adopted names only what the file held. A file with no salt that already
-  carries a `subkey_kdf` record is refused as before. A vault created under the requirement by
+  carries a `subkey_kdf` record is refused as before. One case of that refusal does not fire, and is
+  unchanged here: a `subkey_kdf` row whose value is NULL (only a file writer who recreated `vault_meta`
+  without its NOT NULL constraint makes one) is read as absent. Such a file is still refused without
+  `adopt_keyless`, and with it the `migrate` event still names the row, because the open leaves its
+  record out only when the file held no such row. A vault created under the requirement by
   0.1.0-alpha.20 keeps the event it already has; the journal is append-only and the event changes nothing
   else about the vault. (#54)
 

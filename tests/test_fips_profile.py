@@ -490,6 +490,49 @@ def test_a_file_with_no_salt_that_carries_a_derivation_record_is_still_refused(t
         assert path.read_bytes() == before
 
 
+def _keyless_file_with_a_null_derivation_record(path, with_quorum):
+    """No salt, no entries, no journal, and a ``subkey_kdf`` row whose value is NULL, in a
+    ``vault_meta`` table recreated without its NOT NULL constraint. Only a file writer makes this."""
+    SQLiteMemoryVault(str(path), auto_gate=False, allow_plaintext=True, require_fips=False).close()
+    conn = sqlite3.connect(str(path))
+    conn.execute("DELETE FROM audit_journal")
+    conn.execute("DROP TABLE vault_meta")
+    conn.execute("CREATE TABLE vault_meta (key TEXT PRIMARY KEY, value BLOB)")
+    conn.execute("INSERT INTO vault_meta (key, value) VALUES (?, NULL)", (fips.SUBKEY_KDF_META,))
+    if with_quorum:
+        conn.execute("INSERT INTO vault_meta (key, value) VALUES ('verification_quorum', '3')")
+    conn.commit()
+    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    conn.close()
+
+
+@pytest.mark.parametrize("with_quorum", [False, True])
+def test_a_derivation_record_row_the_file_held_with_no_value_stays_in_what_was_adopted(
+    tmp_path, plain_file, fips_host, with_quorum
+):
+    """The refusal of a derivation record in a file with no salt reads a row whose value is NULL as
+    absent, so such a file reaches the write. The row was the file's: this open replacing its value
+    does not make it this open's own, and the ``migrate`` event still names it."""
+    path = tmp_path / "v.sqlite"
+    _keyless_file_with_a_null_derivation_record(path, with_quorum)
+    before = path.read_bytes()
+    with pytest.raises(VaultIntegrityError, match="holds vault_meta records \\(.*subkey_kdf"):
+        SQLiteMemoryVault(str(path), passphrase=PASS, auto_gate=False, require_fips=True)
+    assert path.read_bytes() == before
+    expected = sorted([fips.SUBKEY_KDF_META] + (["verification_quorum"] if with_quorum else []))
+    v = SQLiteMemoryVault(str(path), passphrase=PASS, auto_gate=False, require_fips=True, adopt_keyless=True)
+    try:
+        assert v.integrity_upgrade is not None
+        assert sorted(v.integrity_upgrade["vault_meta_keys_adopted"]) == expected
+        rows = v._conn.execute("SELECT metadata_json FROM audit_journal WHERE action = 'migrate'").fetchall()
+        assert len(rows) == 1
+        assert sorted(json.loads(rows[0][0])["vault_meta_keys_adopted"]) == expected
+        assert v.verify_audit_chain() is True
+    finally:
+        v.close()
+    assert _meta(path, fips.SUBKEY_KDF_META) == fips.SUBKEY_PBKDF2_SEGMENTS.encode("ascii")
+
+
 def test_its_entries_move_into_a_required_vault_by_snapshot(tmp_path, plain_file, fips_host):
     old = _make(tmp_path / "old.sqlite")
     snapshot = old.export_snapshot()
