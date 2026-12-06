@@ -16,6 +16,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   entry did. One case is left and is documented in `docs/fips.md`:
   a file put in rollback mode from outside, with a journal left mid-transaction, is still rolled back
   before it is refused.
+- **A new vault created under `require_fips` is no longer recorded as adopted from a keyless file.** With
+  the requirement on, the first open writes the key derivation record (`subkey_kdf`) with the salt. That
+  record was then counted as a `vault_meta` record the file had carried, so the open set
+  `integrity_upgrade` (`empty_keyless_file`, `vault_meta_keys_adopted: ["subkey_kdf"]`) and appended a
+  `migrate` event to the journal of a vault that held nothing before it. The record this open wrote is
+  now left out: a new vault has no `migrate` event with the requirement as without it, and the event for
+  a keyless file that really is adopted names only what the file held. A file with no salt that already
+  carries a `subkey_kdf` record is refused as before. A vault created under the requirement by
+  0.1.0-alpha.20 keeps the event it already has; the journal is append-only and the event changes nothing
+  else about the vault. (#54)
 
 ## [0.1.0-alpha.20] - 2026-12-06
 

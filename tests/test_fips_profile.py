@@ -396,6 +396,100 @@ def test_a_vault_created_without_the_requirement_is_refused_and_left_untouched(t
     v.close()
 
 
+def _migrate_events(v):
+    return v._conn.execute("SELECT count(*) FROM audit_journal WHERE action = 'migrate'").fetchone()[0]
+
+
+@pytest.mark.parametrize("how", ["argument", "environment"])
+def test_a_new_vault_created_with_the_requirement_is_not_recorded_as_adopted(
+    tmp_path, file_kind, fips_host, monkeypatch, how
+):
+    """The first open writes the key derivation record with the salt. That record is the open's own:
+    the journal of a new vault has no ``migrate`` event and ``integrity_upgrade`` is None, with the
+    requirement as without it."""
+    path = tmp_path / "v.sqlite"
+    if how == "environment":
+        monkeypatch.setenv(fips.REQUIRE_FIPS_ENV, "1")
+        kwargs = {}
+    else:
+        kwargs = {"require_fips": True}
+    v = SQLiteMemoryVault(str(path), passphrase=PASS, auto_gate=False, **kwargs)
+    try:
+        assert v._require_fips is True
+        assert v.integrity_upgrade is None
+        assert v._conn.execute("SELECT count(*) FROM audit_journal").fetchone()[0] == 0
+        v.remember("decision", "a", "value of A", origin="user")
+        assert _migrate_events(v) == 0
+        assert v.verify_audit_chain() is True
+    finally:
+        v.close()
+    v = SQLiteMemoryVault(str(path), passphrase=PASS, auto_gate=False, **kwargs)
+    try:
+        assert v.integrity_upgrade is None
+        assert _migrate_events(v) == 0
+        assert v.get("decision", "a").content == "value of A"
+    finally:
+        v.close()
+    control = SQLiteMemoryVault(str(tmp_path / "control.sqlite"), passphrase=PASS, auto_gate=False, require_fips=False)
+    try:
+        assert control.integrity_upgrade is None and _migrate_events(control) == 0
+    finally:
+        control.close()
+
+
+def _keyless_file_with_a_pinned_quorum(path, extra=()):
+    """No salt, no entries, no journal, and a ``vault_meta`` record a first keyed open does not write."""
+    SQLiteMemoryVault(str(path), auto_gate=False, allow_plaintext=True, require_fips=False).close()
+    conn = sqlite3.connect(str(path))
+    conn.execute("DELETE FROM audit_journal")
+    conn.execute("DELETE FROM vault_meta")
+    conn.execute("INSERT INTO vault_meta (key, value) VALUES ('verification_quorum', '3')")
+    for key, value in extra:
+        conn.execute("INSERT INTO vault_meta (key, value) VALUES (?, ?)", (key, value))
+    conn.commit()
+    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    conn.close()
+
+
+def test_a_keyless_file_adopted_with_the_requirement_names_what_the_file_held_and_not_the_derivation_record(
+    tmp_path, plain_file, fips_host
+):
+    """The ``migrate`` event of an adopted keyless file still names the records the file carried. The
+    key derivation record this open wrote is not one of them."""
+    path = tmp_path / "v.sqlite"
+    _keyless_file_with_a_pinned_quorum(path)
+    with pytest.raises(VaultIntegrityError, match="vault_meta records \\(verification_quorum\\)"):
+        SQLiteMemoryVault(str(path), passphrase=PASS, auto_gate=False, require_fips=True)
+    v = SQLiteMemoryVault(str(path), passphrase=PASS, auto_gate=False, require_fips=True, adopt_keyless=True)
+    try:
+        assert v.integrity_upgrade["empty_keyless_file"] is True
+        assert v.integrity_upgrade["vault_meta_keys_adopted"] == ["verification_quorum"]
+        rows = v._conn.execute("SELECT metadata_json FROM audit_journal WHERE action = 'migrate'").fetchall()
+        assert len(rows) == 1
+        assert json.loads(rows[0][0])["vault_meta_keys_adopted"] == ["verification_quorum"]
+        assert v.verify_audit_chain() is True
+    finally:
+        v.close()
+    assert _meta(path, fips.SUBKEY_KDF_META) == fips.SUBKEY_PBKDF2_SEGMENTS.encode("ascii")
+
+
+@pytest.mark.parametrize("adopt", [False, True])
+def test_a_file_with_no_salt_that_carries_a_derivation_record_is_still_refused(tmp_path, plain_file, fips_host, adopt):
+    """Only the record this open wrote is left out. One found in a file with no salt is what it
+    always was, a keyed vault whose salt was removed: refused, with or without the opt-in, unchanged."""
+    path = tmp_path / "v.sqlite"
+    _keyless_file_with_a_pinned_quorum(
+        path, extra=[(fips.SUBKEY_KDF_META, fips.SUBKEY_PBKDF2_SEGMENTS.encode("ascii"))]
+    )
+    before = path.read_bytes()
+    for required in (True, False):
+        with pytest.raises(VaultIntegrityError, match="subkey_kdf but vault_meta holds no kdf_salt"):
+            SQLiteMemoryVault(
+                str(path), passphrase=PASS, auto_gate=False, require_fips=required, adopt_keyless=adopt
+            )
+        assert path.read_bytes() == before
+
+
 def test_its_entries_move_into_a_required_vault_by_snapshot(tmp_path, plain_file, fips_host):
     old = _make(tmp_path / "old.sqlite")
     snapshot = old.export_snapshot()

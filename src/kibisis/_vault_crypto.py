@@ -339,6 +339,9 @@ class EntryIntegrityMixin:
                     "INSERT OR REPLACE INTO vault_meta (key, value) VALUES (?, ?)",
                     (_fips.SUBKEY_KDF_META, _fips.SUBKEY_PBKDF2_SEGMENTS.encode("ascii")),
                 )
+                # This open's own record, not one the file held: a file with no salt that carried one
+                # was refused two lines up. _migrate_integrity leaves it out of what was adopted.
+                self._wrote_subkey_kdf = True
             else:
                 salt = os.urandom(16)
             cursor.execute("INSERT INTO vault_meta (key, value) VALUES ('kdf_salt', ?)", (salt,))
@@ -1183,6 +1186,11 @@ class EntryIntegrityMixin:
                 adopted_meta: List[str] = []
                 if not self._was_keyed:
                     adopted_meta = self._keyless_content()[3]
+                    if getattr(self, "_wrote_subkey_kdf", False):
+                        # With FIPS required this open wrote the key derivation record with the salt
+                        # (_vault_salt). The file did not hold it, so a new vault is still a new vault
+                        # and an adopted file's event names only what the file carried.
+                        adopted_meta = [k for k in adopted_meta if k != _fips.SUBKEY_KDF_META]
                 self._set_meta(cursor, "integrity_format", 2)
                 self._set_meta(cursor, "key_check", self._key_check_value())
                 if not self._was_keyed and not adopted_meta:
