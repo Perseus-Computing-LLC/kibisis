@@ -19,6 +19,7 @@ import sys
 from pathlib import Path
 from typing import Mapping, Optional
 
+from . import fips as _fips
 from .keys import resolve_passphrase
 from .vault import SQLiteMemoryVault
 
@@ -209,6 +210,11 @@ def open_vault(
     the next writable open removes them.
     """
     env = os.environ if env is None else env
+    # KIBISIS_REQUIRE_FIPS in ``env`` decides; a mapping without it leaves the process's own value
+    # in force. Checked first, so a process that fails it reads no key file and makes no directory.
+    require_fips = _fips.required(env=env)
+    if require_fips:
+        _fips.check()
     path = db_path or default_db_path(env)
     passphrase = resolve_passphrase(env=env)
     allow_plaintext = plaintext_allowed(env)
@@ -225,11 +231,11 @@ def open_vault(
             raise ConfigError(f"No vault at {path} (nothing to read).")
         return SQLiteMemoryVault(
             path, passphrase=passphrase, allow_plaintext=allow_plaintext and not passphrase, read_only=True,
-            verification_quorum=quorum, env=env, adopt_keyless=adopt_keyless,
+            verification_quorum=quorum, env=env, adopt_keyless=adopt_keyless, require_fips=require_fips,
         )
     if path != ":memory:":
         os.makedirs(os.path.dirname(os.path.abspath(path)), mode=0o700, exist_ok=True)
     return SQLiteMemoryVault(
         path, passphrase=passphrase, allow_plaintext=allow_plaintext, verification_quorum=quorum, env=env,
-        pin_quorum=pin_quorum, adopt_keyless=adopt_keyless,
+        pin_quorum=pin_quorum, adopt_keyless=adopt_keyless, require_fips=require_fips,
     )

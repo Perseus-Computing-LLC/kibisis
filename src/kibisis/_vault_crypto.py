@@ -16,6 +16,7 @@ import unicodedata
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
+from . import fips as _fips
 from ._vault_audit import JOURNAL_FORMAT, _event_hash
 from .crypto import (
     ENTRY_BINDING,
@@ -50,6 +51,20 @@ logger = logging.getLogger("kibisis.vault")
 #: format is upgraded the first time it is opened with its passphrase, after the passphrase has been
 #: checked and the journal has verified.
 INTEGRITY_FORMAT = 3
+
+
+def _fips_subkey_scheme(raw: Any, where: str) -> str:
+    """The key derivation a stored ``subkey_kdf`` value names; ``None`` (no record) is the HKDF one."""
+    if raw is None:
+        return _fips.SUBKEY_HKDF
+    try:
+        name = bytes(raw).decode("ascii") if isinstance(raw, (bytes, bytearray, memoryview)) else str(raw)
+    except UnicodeDecodeError:
+        name = repr(raw)
+    if name not in _fips.SUBKEY_SCHEMES or name == _fips.SUBKEY_HKDF:
+        # The HKDF derivation is the absence of a record; a record naming it was not written by Kibisis.
+        raise ValueError(f"{where}: unknown vault key derivation record {name!r}")
+    return name
 
 
 class EntryIntegrityError(PermissionError):
@@ -188,7 +203,8 @@ class EntryIntegrityMixin:
 
     def _refuse_keyed_records_without_salt(self, *, sealed_rows: bool = True) -> None:
         """Raise :class:`VaultIntegrityError` when the file holds what only a keyed vault writes but no
-        ``kdf_salt``: a key check, a meta MAC, an integrity format of 2 or more in ``vault_meta``, or
+        ``kdf_salt``: a key check, a meta MAC, a key derivation record (``subkey_kdf``, written with
+        the salt), an integrity format of 2 or more in ``vault_meta``, or
         (``sealed_rows``, R5-3) an entity row that is sealed (``is_encrypted`` not 0, or an envelope).
         The salt was removed. Without it the records cannot be checked and the file would read as a
         plaintext vault (read-only) or be given a fresh salt and fail every row only after writing it
@@ -197,12 +213,15 @@ class EntryIntegrityMixin:
         if self._has_meta_key("kdf_salt"):
             return
         keyed: List[str] = []
-        if self._has_meta_key("integrity_format") or self._has_meta_key("key_check") or self._has_meta_key("meta_mac"):
+        if (
+            self._has_meta_key("integrity_format") or self._has_meta_key("key_check")
+            or self._has_meta_key("meta_mac") or self._has_meta_key(_fips.SUBKEY_KDF_META)
+        ):
             rows = self._conn.execute(
-                "SELECT key FROM vault_meta WHERE key IN ('key_check', 'meta_mac', 'integrity_format')"
+                "SELECT key FROM vault_meta WHERE key IN ('key_check', 'meta_mac', 'integrity_format', 'subkey_kdf')"
             ).fetchall()
             present = {r[0] for r in rows}
-            keyed = [k for k in ("key_check", "meta_mac") if k in present]
+            keyed = [k for k in ("key_check", "meta_mac", _fips.SUBKEY_KDF_META) if k in present]
             if "integrity_format" in present and self._integrity_format_record() >= 2:
                 keyed.append("integrity_format >= 2")
         if sealed_rows and self._table_exists("entities"):
@@ -312,9 +331,35 @@ class EntryIntegrityMixin:
             if row is not None:
                 return bytes(row[0])
             self._refuse_keyed_records_without_salt()
-            salt = os.urandom(16)
+            if self._require_fips:
+                # A vault created with FIPS required: the salt comes from OpenSSL's random generator,
+                # and the record of how its integrity keys are derived is written with it.
+                salt = _fips.random_bytes(16)
+                cursor.execute(
+                    "INSERT OR REPLACE INTO vault_meta (key, value) VALUES (?, ?)",
+                    (_fips.SUBKEY_KDF_META, _fips.SUBKEY_PBKDF2_SEGMENTS.encode("ascii")),
+                )
+            else:
+                salt = os.urandom(16)
             cursor.execute("INSERT INTO vault_meta (key, value) VALUES ('kdf_salt', ?)", (salt,))
             return salt
+
+    def _subkey_scheme(self) -> str:
+        """How this vault's signing, digest and term keys come from the passphrase: the ``subkey_kdf``
+        record, or the HKDF derivation when there is none. The record is covered by the meta MAC, and
+        a changed one yields other keys, so the key check fails."""
+        try:
+            raw = self._meta(_fips.SUBKEY_KDF_META)
+        except Exception:  # noqa: BLE001 - no vault_meta table yet
+            raw = None
+        return _fips_subkey_scheme(raw, self.db_path)
+
+    def _refuse_subkeys_outside_fips(self) -> None:
+        """With FIPS required, refuse a vault that was not created with FIPS required: its integrity
+        keys were made with HKDF. A rekeyed one no longer derives them, but they are the same keys, so
+        it is refused too."""
+        if self._require_fips and self._subkey_scheme() != _fips.SUBKEY_PBKDF2_SEGMENTS:
+            raise _fips.FipsRequiredError(f"{self.db_path}: {_fips.HKDF_VAULT_REFUSAL}")
 
     def encryption_status(self) -> Dict[str, int]:
         """Counts of live entries by storage form. ``plaintext`` should be 0 on an encrypted vault."""
@@ -754,7 +799,7 @@ class EntryIntegrityMixin:
             found.append(f"{unparsable} of {len(rows)} entries whose sealed envelope is missing or malformed")
         if bound:
             found.append(f"{bound} of {len(rows)} entries sealed with its binding (an integrity format 2 seal)")
-        provider = AESGCMCryptoEnvelopeProvider(salt=salt)
+        provider = AESGCMCryptoEnvelopeProvider(salt=salt, require_fips=self._require_fips)
         opened = 0
         closed: List[str] = []
         rebound = 0
@@ -805,7 +850,9 @@ class EntryIntegrityMixin:
                 f"0.1.0a5 file: it holds {'; '.join(found)}. Only a genuine 0.1.0a5 file is migrated; the "
                 "integrity records were removed. Refusing to migrate; restore the records before opening."
             )
-        return salt, derive_vault_keys(passphrase, salt)
+        return salt, derive_vault_keys(
+            passphrase, salt, scheme=self._subkey_scheme(), require_fips=self._require_fips
+        )
 
     def _upgrade_integrity(self) -> None:
         """Check the passphrase, then bring an older vault up to INTEGRITY_FORMAT, then check the records.

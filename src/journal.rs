@@ -20,6 +20,7 @@
 
 use std::fmt;
 
+use crate::backend::{self, BackendError};
 use crate::{sha256, AuditEvent};
 
 /// Layout version written by this crate; rows carry it in [`AuditEvent::format`].
@@ -34,8 +35,6 @@ pub const HEAD_MAC_DOMAIN: &[u8] = b"kibisis audit head v1:";
 /// Canonical metadata of an event without metadata.
 pub const EMPTY_METADATA_JSON: &str = "{}";
 
-const SHA256_BLOCK: usize = 64;
-
 fn hex(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() * 2);
     for b in bytes {
@@ -44,22 +43,19 @@ fn hex(bytes: &[u8]) -> String {
     out
 }
 
-/// HMAC-SHA256 (RFC 2104) as lowercase hex, over the crate's own SHA-256.
+/// HMAC-SHA256 (RFC 2104) as lowercase hex.
+///
+/// The default build computes it over the crate's own SHA-256 and never fails. A build with the
+/// `fips` feature asks the system OpenSSL, and panics if the active provider refuses the key
+/// (a FIPS provider may refuse a short one); use [`try_hmac_sha256_hex`] to get that as an error.
 pub fn hmac_sha256_hex(key: &[u8], message: &[u8]) -> String {
-    let mut block = [0u8; SHA256_BLOCK];
-    if key.len() > SHA256_BLOCK {
-        block[..32].copy_from_slice(&sha256(key));
-    } else {
-        block[..key.len()].copy_from_slice(key);
-    }
-    let mut inner = Vec::with_capacity(SHA256_BLOCK + message.len());
-    inner.extend(block.iter().map(|b| b ^ 0x36));
-    inner.extend_from_slice(message);
-    let inner_hash = sha256(&inner);
-    let mut outer = Vec::with_capacity(SHA256_BLOCK + 32);
-    outer.extend(block.iter().map(|b| b ^ 0x5c));
-    outer.extend_from_slice(&inner_hash);
-    hex(&sha256(&outer))
+    try_hmac_sha256_hex(key, message).unwrap_or_else(|e| panic!("{e}"))
+}
+
+/// [`hmac_sha256_hex`], reporting a backend that refuses instead of panicking. Always `Ok` in
+/// the default build.
+pub fn try_hmac_sha256_hex(key: &[u8], message: &[u8]) -> Result<String, BackendError> {
+    backend::hmac_sha256(key, message).map(|mac| hex(&mac))
 }
 
 /// Quote `s` as a JSON string literal the way Python's `json.dumps(s, ensure_ascii=False)` does.
@@ -144,7 +140,20 @@ pub fn event_hash_v3(f: &EventFields<'_>) -> String {
 }
 
 /// Version 1 head MAC: HMAC-SHA256 hex over `"kibisis audit head v1:[sequence,"event_hash"]"`.
+///
+/// Panics only where [`hmac_sha256_hex`] does (a `fips` build whose provider refuses the key);
+/// [`try_head_mac_v1`] reports that as an error.
 pub fn head_mac_v1(signing_key: &[u8], sequence: u64, event_hash: &str) -> String {
+    try_head_mac_v1(signing_key, sequence, event_hash).unwrap_or_else(|e| panic!("{e}"))
+}
+
+/// [`head_mac_v1`], reporting a backend that refuses instead of panicking. Always `Ok` in the
+/// default build.
+pub fn try_head_mac_v1(
+    signing_key: &[u8],
+    sequence: u64,
+    event_hash: &str,
+) -> Result<String, BackendError> {
     let mut message = Vec::with_capacity(HEAD_MAC_DOMAIN.len() + 90);
     message.extend_from_slice(HEAD_MAC_DOMAIN);
     message.push(b'[');
@@ -152,7 +161,7 @@ pub fn head_mac_v1(signing_key: &[u8], sequence: u64, event_hash: &str) -> Strin
     message.push(b',');
     message.extend_from_slice(json_quote(event_hash).as_bytes());
     message.push(b']');
-    hmac_sha256_hex(signing_key, &message)
+    try_hmac_sha256_hex(signing_key, &message)
 }
 
 /// The signed chain head: which row is last, under which hash, and the MAC binding the two.
@@ -164,13 +173,24 @@ pub struct JournalHead {
 }
 
 impl JournalHead {
-    /// Sign `(sequence, event_hash)` as the current head.
+    /// Sign `(sequence, event_hash)` as the current head. Panics only where [`head_mac_v1`]
+    /// does; [`JournalHead::try_sign`] reports that as an error.
     pub fn sign(signing_key: &[u8], sequence: u64, event_hash: &str) -> Self {
-        JournalHead {
+        Self::try_sign(signing_key, sequence, event_hash).unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    /// [`JournalHead::sign`], reporting a backend that refuses instead of panicking. Always
+    /// `Ok` in the default build.
+    pub fn try_sign(
+        signing_key: &[u8],
+        sequence: u64,
+        event_hash: &str,
+    ) -> Result<Self, BackendError> {
+        Ok(JournalHead {
             sequence,
             event_hash: event_hash.to_string(),
-            mac: head_mac_v1(signing_key, sequence, event_hash),
-        }
+            mac: try_head_mac_v1(signing_key, sequence, event_hash)?,
+        })
     }
 }
 
@@ -189,6 +209,9 @@ pub enum ChainError {
     MissingHead,
     /// The head's MAC does not verify under the signing key.
     HeadMac,
+    /// The head's MAC could not be computed, so the head is unchecked. Only a build with the
+    /// `fips` feature returns this, when the active OpenSSL provider refuses the signing key.
+    HeadMacUnavailable(String),
     /// The head is signed for a row past the end of the journal: rows were removed from the tail.
     TailCut {
         head_sequence: u64,
@@ -214,6 +237,9 @@ impl fmt::Display for ChainError {
             ChainError::HashMismatch { sequence } => write!(f, "row {sequence} was edited: hash mismatch"),
             ChainError::MissingHead => write!(f, "format 3 journal has no signed head"),
             ChainError::HeadMac => write!(f, "signed head does not verify under the signing key"),
+            ChainError::HeadMacUnavailable(why) => {
+                write!(f, "signed head was not checked: {why}")
+            }
             ChainError::TailCut {
                 head_sequence,
                 last_sequence,
@@ -303,10 +329,9 @@ pub fn verify_chain_with(
         None => return Ok(()),
         Some(h) => h,
     };
-    if !constant_time_eq(
-        &head_mac_v1(signing_key, head.sequence, &head.event_hash),
-        &head.mac,
-    ) {
+    let expected_mac = try_head_mac_v1(signing_key, head.sequence, &head.event_hash)
+        .map_err(|e| ChainError::HeadMacUnavailable(e.to_string()))?;
+    if !constant_time_eq(&expected_mac, &head.mac) {
         return Err(ChainError::HeadMac);
     }
     match events.last() {

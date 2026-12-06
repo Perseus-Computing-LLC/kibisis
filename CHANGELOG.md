@@ -8,6 +8,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Opt-in `fips` Cargo feature and `require_fips`.** With `--features fips`, `kibisis_native` and the Rust
+  crate do SHA-256 and HMAC-SHA256 through the system OpenSSL 3 `libcrypto`, linked dynamically (never
+  vendored), so on a host in FIPS mode the host's FIPS provider does the work. `SQLiteMemoryVault(...,
+  require_fips=True)` or `KIBISIS_REQUIRE_FIPS=1` refuses to open a vault unless `hashlib`, the `cryptography`
+  backend and `kibisis_native` all report a FIPS provider, and then: refuses a PBKDF2 passphrase under 8
+  characters, takes salts and new keys from OpenSSL's `RAND_bytes`, seals with AES-256-GCM using an IV
+  generated inside the provider (same stored envelope), and derives the signing, digest and term keys as
+  segments of one PBKDF2 output (`subkey_kdf = pbkdf2-segments-v1`) instead of HKDF-Expand. A vault created
+  without the requirement is refused when it is on and is moved by snapshot export and import. The default
+  build and existing vault files are unchanged. Kibisis is not a validated module and SQLCipher's page
+  encryption is outside this; [docs/fips.md](docs/fips.md) says what is and is not covered.
+- `kibisis_native.crypto_backend()` and `kibisis.fips.status()` report which implementation and OpenSSL
+  provider answer.
 - **Spill purge with an evidence record.** `SQLiteMemoryVault.spill_purge()` and `python -m kibisis spill-purge`
   remove a value from every store inside the vault file in one operation: the value is found by entry, by
   the value itself or by a search pattern; it is tombstoned in every scope; every copy is deleted, live or
@@ -45,6 +58,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   snapshots open only in this vault, not in another vault that shares the new passphrase.
 - Snapshot files, backups and anything outside the vault file (transcripts, logs, the storage medium) are
   not tracked or touched; the record lists them as outstanding.
+
+### Changed
+- `rekey()` refuses a new passphrase shorter than 12 characters, the rule an open already applied. Before,
+  a vault could be rekeyed to a passphrase that every later open refused.
+- Rust: `journal::ChainError` has a new variant, `HeadMacUnavailable`. A `match` on it without a wildcard
+  arm needs one.
+- `kibisis_native.event_hash_v3`, `metadata_digest`, `verify_chain` and `FileLeaseCoordinator(...)` raise
+  `RuntimeError` when the backend cannot compute SHA-256 (possible only in a `fips` build).
+- `python -m kibisis mcp-http-token`, `mcp-http-serve`, `admit` and `spill-purge` exit 2 with one line when
+  a FIPS requirement refuses (the process fails the check, or the vault was created without the
+  requirement). `aml-serve` checks the process once at start and exits 2 the same way; before, it started
+  and every request failed.
 
 ## [0.1.0-alpha.19] - 2026-12-01
 

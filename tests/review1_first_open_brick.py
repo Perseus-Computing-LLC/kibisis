@@ -58,7 +58,7 @@ def test_attack_kill_during_kdf_after_salt_commit_bricks_vault(tmp_path, monkeyp
     db = tmp_path / "vault.sqlite"
     calls = []
 
-    def die_in_kdf(passphrase, salt):
+    def die_in_kdf(passphrase, salt, **_kwargs):
         calls.append(salt)
         raise _Killed()  # the salt transaction has committed; the PBKDF2 stretch is running
 

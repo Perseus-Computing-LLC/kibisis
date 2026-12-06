@@ -8,12 +8,16 @@
 //! No call here can panic into Python: a bad `ttl_seconds` is a `ValueError`, and the coordinator sits
 //! behind a mutex, so concurrent calls on one `FileLeaseCoordinator` from several threads wait their turn
 //! instead of failing with "Already borrowed".
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 
 use pyo3::create_exception;
-use pyo3::exceptions::{PyException, PyOSError, PyValueError};
+use pyo3::exceptions::{PyException, PyOSError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
+#[cfg(feature = "fips")]
+use pyo3::types::PyBytes;
+use pyo3::types::PyDict;
 
 use kibisis::journal::{self, EventFields, JournalHead};
 use kibisis::FileLeaseCoordinator as Inner;
@@ -106,6 +110,26 @@ impl PyLease {
     }
 }
 
+/// Set once the backend has computed a SHA-256 known answer in this process.
+static BACKEND_READY: AtomicBool = AtomicBool::new(false);
+
+/// Raises `RuntimeError` when the backend cannot hash. Hashing in the crate is infallible and
+/// panics when OpenSSL has no SHA-256 to offer (`fips` build, for example `fips=yes` with the
+/// FIPS provider not loaded); the functions here that hash call this first. A pass is remembered,
+/// a failure is asked again on the next call.
+fn backend_ready() -> PyResult<()> {
+    if BACKEND_READY.load(Ordering::Relaxed) {
+        return Ok(());
+    }
+    kibisis::backend::self_check().map_err(|e| {
+        PyRuntimeError::new_err(format!(
+            "the cryptographic backend cannot compute SHA-256: {e}"
+        ))
+    })?;
+    BACKEND_READY.store(true, Ordering::Relaxed);
+    Ok(())
+}
+
 /// File-backed lease coordinator: `FileLeaseCoordinator(dir)`.
 ///
 /// Every method takes `&self` and locks the inner coordinator for the call, outside the GIL, so threads
@@ -128,6 +152,7 @@ impl PyFileLeaseCoordinator {
 impl PyFileLeaseCoordinator {
     #[new]
     fn new(dir: String) -> PyResult<Self> {
+        backend_ready()?; // lock file names are SHA-256 digests
         Inner::new(&dir)
             .map(|inner| Self {
                 inner: Mutex::new(inner),
@@ -261,6 +286,7 @@ fn verify_chain(
     signing_key: &[u8],
     head_required: bool,
 ) -> PyResult<Option<String>> {
+    backend_ready()?;
     let mut rows = Vec::new();
     for row in events.try_iter()? {
         rows.push(audit_event_from_py(&row?)?);
@@ -296,8 +322,9 @@ fn event_hash_v3(
     prev_hash: &str,
     author_id: Option<&str>,
     metadata_json: Option<&str>,
-) -> String {
-    journal::event_hash_v3(&EventFields {
+) -> PyResult<String> {
+    backend_ready()?;
+    Ok(journal::event_hash_v3(&EventFields {
         sequence,
         timestamp,
         action,
@@ -308,20 +335,74 @@ fn event_hash_v3(
         prev_hash,
         author_id,
         metadata_json,
-    })
+    }))
 }
 
 /// Version-1 head MAC (see `kibisis::journal::head_mac_v1`).
+///
+/// Raises `RuntimeError` only in a build with the `fips` feature, when the active OpenSSL
+/// provider refuses the signing key; nothing is computed in its place.
 #[pyfunction]
-fn head_mac_v1(signing_key: &[u8], sequence: u64, event_hash: &str) -> String {
-    journal::head_mac_v1(signing_key, sequence, event_hash)
+fn head_mac_v1(signing_key: &[u8], sequence: u64, event_hash: &str) -> PyResult<String> {
+    journal::try_head_mac_v1(signing_key, sequence, event_hash)
+        .map_err(|e| PyRuntimeError::new_err(e.to_string()))
+}
+
+/// AES-256-GCM encryption with the 96-bit IV generated inside the OpenSSL provider; returns
+/// `(iv, ciphertext, tag)`. Present only in a build with the `fips` feature. `aad` of `None` and
+/// of empty bytes are the same. Raises `ValueError` for a key that is not 32 bytes and
+/// `RuntimeError` when OpenSSL refuses.
+#[cfg(feature = "fips")]
+#[pyfunction]
+#[pyo3(signature = (key, plaintext, aad=None))]
+fn aes256_gcm_seal_generated_iv<'py>(
+    py: Python<'py>,
+    key: &[u8],
+    plaintext: &[u8],
+    aad: Option<&[u8]>,
+) -> PyResult<(
+    Bound<'py, PyBytes>,
+    Bound<'py, PyBytes>,
+    Bound<'py, PyBytes>,
+)> {
+    if key.len() != 32 {
+        return Err(PyValueError::new_err(format!(
+            "AES-256-GCM needs a 32-byte key, got {} bytes",
+            key.len()
+        )));
+    }
+    let sealed = kibisis::backend::aes256_gcm_seal_generated_iv(key, plaintext, aad)
+        .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+    Ok((
+        PyBytes::new(py, &sealed.iv),
+        PyBytes::new(py, &sealed.ciphertext),
+        PyBytes::new(py, &sealed.tag),
+    ))
+}
+
+/// Which cryptographic implementation this extension calls and what it reports: `backend`
+/// (`"rust"`, or `"openssl"` when built with the `fips` feature), `openssl_version`,
+/// `fips_enabled` (OpenSSL's default properties require FIPS), `sha256_provider`, and
+/// `fips_provider_active` (the three together: an OpenSSL build, FIPS required, and the provider
+/// named `fips` answering for SHA-256).
+#[pyfunction]
+fn crypto_backend(py: Python<'_>) -> PyResult<Bound<'_, PyDict>> {
+    let info = kibisis::backend::info();
+    let out = PyDict::new(py);
+    out.set_item("backend", info.name)?;
+    out.set_item("openssl_version", info.openssl_version.as_deref())?;
+    out.set_item("fips_enabled", info.fips_enabled)?;
+    out.set_item("sha256_provider", info.sha256_provider.as_deref())?;
+    out.set_item("fips_provider_active", info.fips_provider_active())?;
+    Ok(out)
 }
 
 /// SHA-256 hex of the canonical metadata JSON (`{}` for none).
 #[pyfunction]
 #[pyo3(signature = (metadata_json=None))]
-fn metadata_digest(metadata_json: Option<&str>) -> String {
-    journal::metadata_digest(metadata_json)
+fn metadata_digest(metadata_json: Option<&str>) -> PyResult<String> {
+    backend_ready()?;
+    Ok(journal::metadata_digest(metadata_json))
 }
 
 /// Version of the kibisis crate this extension was built from.
@@ -340,6 +421,9 @@ fn kibisis_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(metadata_digest, m)?)?;
     m.add_function(wrap_pyfunction!(verify_chain, m)?)?;
     m.add_function(wrap_pyfunction!(crate_version, m)?)?;
+    m.add_function(wrap_pyfunction!(crypto_backend, m)?)?;
+    #[cfg(feature = "fips")]
+    m.add_function(wrap_pyfunction!(aes256_gcm_seal_generated_iv, m)?)?;
     m.add("JOURNAL_FORMAT", journal::JOURNAL_FORMAT)?;
     Ok(())
 }

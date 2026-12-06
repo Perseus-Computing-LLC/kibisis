@@ -51,6 +51,12 @@ jobs:
       - name: Cargo check on MSRV
         run: cargo check --verbose
 
+      - name: Cargo check on MSRV with the fips feature
+        run: |
+          sudo -S -p '' apt-get update
+          sudo -S -p '' apt-get install -y --no-install-recommends libssl-dev pkg-config
+          cargo check --locked --features fips --verbose
+
   test-rust-miri:
     name: Rust Miri (Undefined Behavior Check)
     runs-on: ubuntu-latest
@@ -118,5 +124,66 @@ jobs:
           "$PY" -c "import platform, sqlcipher3, kibisis; print(platform.system(), platform.machine(), 'kibisis', kibisis.__version__, 'with', sqlcipher3.__name__)"
 
       - name: Run pytest
+        run: |
+          pytest tests -v
+
+  # The opt-in `fips` feature: SHA-256, HMAC-SHA256 and AES-256-GCM through the system OpenSSL 3.
+  # The runner is not in FIPS mode, so this checks the build, the dynamic linkage, agreement with
+  # the default build and the refusals; a host in FIPS mode is checked separately (docs/fips.md).
+  test-fips-feature:
+    name: fips feature (system OpenSSL 3)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master, pinned 2026-10-25
+        with:
+          toolchain: 1.97.1
+          components: clippy
+
+      - name: Install OpenSSL 3 headers
+        run: |
+          sudo -S -p '' apt-get update
+          sudo -S -p '' apt-get install -y --no-install-recommends libssl-dev pkg-config
+          openssl version
+
+      - name: Clippy with the feature
+        run: |
+          cargo clippy --locked --features fips --all-targets -- -D warnings
+          cargo clippy --locked --features fips --manifest-path bindings/python/Cargo.toml --all-targets -- -D warnings
+
+      - name: Rust tests with the feature
+        run: cargo test --locked --features fips
+
+      - name: Build and install kibisis_native with the feature
+        run: |
+          python -m pip install --upgrade pip
+          pip install pydantic cryptography sqlcipher3 numpy pytest maturin
+          (cd bindings/python && maturin build --release --locked --features fips --compatibility linux --out "$RUNNER_TEMP/native-wheel-fips")
+          pip install "$RUNNER_TEMP"/native-wheel-fips/*.whl
+          python -c "import kibisis_native as n; r = n.crypto_backend(); print(r); assert r['backend'] == 'openssl'"
+
+      # The system libcrypto, loaded at run time: named as a dependency, not copied into the wheel
+      # and not compiled into the extension.
+      - name: The extension links the system libcrypto dynamically
+        run: |
+          DIR=$(python -c "import kibisis_native, os; print(os.path.dirname(kibisis_native.__file__))")
+          SO=$(ls "$DIR"/*.so)
+          readelf -d "$SO" | grep NEEDED
+          readelf -d "$SO" | grep -q 'NEEDED.*libcrypto\.so\.3'
+          # The EVP functions have to be imports, resolved from the shared library at run time. An
+          # extension with OpenSSL compiled in defines them itself and imports none.
+          nm -D --undefined-only "$SO" | grep -q ' EVP_MAC_init'
+          if ls "$DIR"/../kibisis_native.libs 2>/dev/null; then echo "a library was copied into the wheel"; exit 1; fi
+          ldd "$SO" | grep libcrypto
+
+      - name: Run pytest against the feature build
         run: |
           pytest tests -v
