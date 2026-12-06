@@ -483,6 +483,7 @@ class SQLiteMemoryVault(
         self._integrity_format = 1
         self._converted_to_sqlcipher = False
         self._was_keyed = False
+        self._wrote_subkey_kdf = False  # True once this open added a key derivation record the file did not hold
         self._prechecked_keys: Optional[Tuple[bytes, Tuple[bytes, bytes, bytes]]] = None
         #: Counts from the integrity upgrade this open performed, or None when none was needed.
         self.integrity_upgrade: Optional[Dict[str, Any]] = None

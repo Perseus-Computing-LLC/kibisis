@@ -335,10 +335,18 @@ class EntryIntegrityMixin:
                 # A vault created with FIPS required: the salt comes from OpenSSL's random generator,
                 # and the record of how its integrity keys are derived is written with it.
                 salt = _fips.random_bytes(16)
+                # Asked by row, not by value: _refuse_keyed_records_without_salt reads a row whose value
+                # is NULL as absent, so a file can reach this line already holding one.
+                held = cursor.execute(
+                    "SELECT 1 FROM vault_meta WHERE key = ?", (_fips.SUBKEY_KDF_META,)
+                ).fetchone() is not None
                 cursor.execute(
                     "INSERT OR REPLACE INTO vault_meta (key, value) VALUES (?, ?)",
                     (_fips.SUBKEY_KDF_META, _fips.SUBKEY_PBKDF2_SEGMENTS.encode("ascii")),
                 )
+                # This open's own record only when the file held no such row. _migrate_integrity then
+                # leaves it out of what was adopted; a row the file held stays in.
+                self._wrote_subkey_kdf = not held
             else:
                 salt = os.urandom(16)
             cursor.execute("INSERT INTO vault_meta (key, value) VALUES ('kdf_salt', ?)", (salt,))
@@ -1183,6 +1191,11 @@ class EntryIntegrityMixin:
                 adopted_meta: List[str] = []
                 if not self._was_keyed:
                     adopted_meta = self._keyless_content()[3]
+                    if getattr(self, "_wrote_subkey_kdf", False):
+                        # With FIPS required this open wrote the key derivation record with the salt
+                        # (_vault_salt), and the file held no such row before. A new vault is still a
+                        # new vault, and an adopted file's event names only what the file carried.
+                        adopted_meta = [k for k in adopted_meta if k != _fips.SUBKEY_KDF_META]
                 self._set_meta(cursor, "integrity_format", 2)
                 self._set_meta(cursor, "key_check", self._key_check_value())
                 if not self._was_keyed and not adopted_meta:
