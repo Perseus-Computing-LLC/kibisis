@@ -89,11 +89,21 @@ them; set the variable, or pass the argument.
 
 Their signing, digest and term keys came from HKDF-Expand, which the `cryptography` package
 computes as separate HMAC calls and not as one of the provider's key derivation services. Opening
-such a vault with the requirement on is refused before anything in the file is changed, including
-the schema changes an open otherwise makes to a file written by an older release and the switch to
-write-ahead logging it makes on a file that was put in another journal mode. To move its
-entries, open it without the requirement, `export_snapshot()`, create a new vault with the
-requirement on, and `import_snapshot()` into it.
+such a vault with the requirement on is refused before Kibisis changes anything in the file: no
+entry or record is written, the schema changes an open otherwise makes to a file written by an older
+release are not made, and a file that was put in another journal mode is not switched to write-ahead
+logging. The file of a vault that was closed is byte for byte the same after the refusal (where the
+refusal is made on a read-only connection, SQLite can leave an empty `-wal` and a `-shm` file beside
+it).
+
+One thing can still change, and SQLite does it on any open that may write, a refused one included:
+work an earlier process left unfinished is finished first. A write-ahead log left by a process that
+ended without closing the vault (a kill, a crash, or a copy taken while the vault was open) is
+folded into the file and removed, and a rollback journal left in the middle of a transaction is
+rolled back and removed. The entries are the same before and after.
+
+To move its entries, open it without the requirement, `export_snapshot()`, create a new vault with
+the requirement on, and `import_snapshot()` into it.
 
 A vault created with the requirement on opens without it as well.
 

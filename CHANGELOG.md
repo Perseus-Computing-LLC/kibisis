@@ -66,8 +66,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   arm needs one.
 - `kibisis_native.event_hash_v3`, `metadata_digest`, `verify_chain` and `FileLeaseCoordinator(...)` raise
   `RuntimeError` when the backend cannot compute SHA-256 (possible only in a `fips` build).
-- `python -m kibisis mcp-http-token` exits 2 with one line when `KIBISIS_REQUIRE_FIPS` is set and the process
-  fails the check.
+- `python -m kibisis mcp-http-token`, `mcp-http-serve`, `admit` and `spill-purge` exit 2 with one line when
+  a FIPS requirement refuses (the process fails the check, or the vault was created without the
+  requirement). `aml-serve` checks the process once at start and exits 2 the same way; before, it started
+  and every request failed.
 
 ## [0.1.0-alpha.19] - 2026-12-01
 

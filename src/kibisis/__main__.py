@@ -19,6 +19,8 @@ from typing import Optional, Tuple
 
 from .config import ConfigError, cli_refusal_text, default_db_path, open_vault, resolve_scope, validate_scope
 from ._operator import NotInteractive, account_identity, require_terminal
+from . import fips as _fips
+from .fips import FipsRequiredError
 from .protocols import EncryptionRequiredError
 from .vault import ORIGINS, AdmissionRefused, SQLiteMemoryVault
 
@@ -59,7 +61,7 @@ def _admit(args: argparse.Namespace) -> int:
         # A person at a terminal: the one open that may pin the quorum, and the one that may adopt the
         # entries of a vault file that has no salt (--adopt-keyless, R5-1).
         vault = open_vault(args.db, pin_quorum=True, adopt_keyless=bool(args.adopt_keyless))
-    except (ConfigError, EncryptionRequiredError) as exc:
+    except (ConfigError, EncryptionRequiredError, FipsRequiredError) as exc:
         print(f"refused: {cli_refusal_text(exc)}", file=sys.stderr)
         return 2
     except (ValueError, PermissionError) as exc:  # wrong passphrase, not a vault, a keyless file without the flag
@@ -212,6 +214,14 @@ def _aml_serve(args: argparse.Namespace) -> int:
     # Evaluation traffic is not mirrored into an operator's Argus ledger unless ARGUS_LEDGER_PATH says so.
     os.environ.setdefault("ARGUS_LEDGER_PATH", "")
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
+    if _fips.required():
+        # Every per-user vault reads the same variable and would refuse on its own, one request at a
+        # time. Say it once, before listening.
+        try:
+            _fips.check()
+        except FipsRequiredError as refused:
+            print(f"aml-serve: {refused}", file=sys.stderr)
+            return 2
     try:
         digest = _aml_key_sha256(args)
     except (OSError, ValueError) as exc:
@@ -264,7 +274,7 @@ def _mcp_http_serve(args: argparse.Namespace) -> int:
         members = load_members(args.members)
         scope = validate_scope(args.scope or os.environ.get("KIBISIS_SCOPE") or "team")
         vault = open_vault(args.db)
-    except (OSError, ValueError, ConfigError, EncryptionRequiredError) as exc:
+    except (OSError, ValueError, ConfigError, EncryptionRequiredError, FipsRequiredError) as exc:
         print(f"mcp-http-serve: {exc}", file=sys.stderr)
         return 2
     try:
@@ -292,7 +302,6 @@ def _mcp_http_serve(args: argparse.Namespace) -> int:
 
 
 def _mcp_http_token(args: argparse.Namespace) -> int:
-    from .fips import FipsRequiredError
     from .mcp_http import _MEMBER_RE, new_token, token_digest
 
     if not _MEMBER_RE.match(args.name):
@@ -335,7 +344,7 @@ def _spill_purge(args: argparse.Namespace) -> int:
     try:
         scope = validate_scope(args.scope) if args.scope is not None else resolve_scope()
         vault = open_vault(args.db)
-    except (ConfigError, EncryptionRequiredError, ValueError, PermissionError) as exc:
+    except (ConfigError, EncryptionRequiredError, FipsRequiredError, ValueError, PermissionError) as exc:
         print(f"refused: {cli_refusal_text(exc)}", file=sys.stderr)
         return 2
     pending: Optional[str] = None

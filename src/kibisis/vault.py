@@ -681,7 +681,15 @@ class SQLiteMemoryVault(
             # outside (PRAGMA journal_mode = delete, or a VACUUM INTO copy) would have its header
             # rewritten by an open that then refuses it.
             try:
-                if self._has_meta_key("kdf_salt"):
+                try:
+                    created_with_a_passphrase = self._meta("kdf_salt") is not None
+                except sqlcipher3.OperationalError as error:
+                    if "no such table" not in str(error):
+                        # Locked by another connection, or unreadable: the file cannot be judged
+                        # yet, so it is not opened (and not switched) on a guess.
+                        raise
+                    created_with_a_passphrase = False  # no vault_meta: nothing here was keyed yet
+                if created_with_a_passphrase:
                     self._refuse_subkeys_outside_fips()
             except BaseException:
                 self._conn.close()
