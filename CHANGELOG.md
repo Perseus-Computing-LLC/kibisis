@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **A refused open under `require_fips` no longer folds a leftover write-ahead log into the vault file.**
+  Where a write-ahead log is beside the file, the check for a vault that was not created with the
+  requirement is now made on a read-only connection before the writable one. Before, the writable
+  connection came first, and SQLite folded in what an earlier process had left (a kill, a crash, a copy
+  taken while the vault was open) before the open was refused, so the file's bytes changed although no
+  entry did. One case is left and is documented in `docs/fips.md`:
+  a file put in rollback mode from outside, with a journal left mid-transaction, is still rolled back
+  before it is refused.
+
 ## [0.1.0-alpha.20] - 2026-12-06
 
 ### Added
