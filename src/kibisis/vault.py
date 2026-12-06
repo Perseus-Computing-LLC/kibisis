@@ -658,6 +658,8 @@ class SQLiteMemoryVault(
                 pass
             except OSError:
                 pass
+        if passphrase and getattr(self, "_require_fips", False) and path != ":memory:":
+            self._refuse_on_a_read_only_connection(path, passphrase, memory_security)
         self._conn = sqlcipher3.connect(path, timeout=30.0, check_same_thread=False)
         self._conn.row_factory = sqlcipher3.Row
         self._sqlcipher_active = False
@@ -707,6 +709,52 @@ class SQLiteMemoryVault(
         self._configure_db()
         if self._cache_mb is not None:
             self._conn.execute(f"PRAGMA cache_size = -{self._cache_mb * 1024}")
+
+    def _refuse_on_a_read_only_connection(self, path: str, passphrase: str, memory_security: bool) -> None:
+        """With FIPS required, judge a vault file that has a write-ahead log beside it on a read-only
+        connection before the writable one is made.
+
+        A connection that may write folds a write-ahead log an earlier process left (a kill, a crash,
+        a copy taken while the vault was open) into the file before anything can be read. That rewrote
+        the file of a vault the open then refused. A read-only connection reads through the log and
+        leaves it, and the file, as they are. With no log beside the file there is nothing to fold
+        in, and the writable open's own check refuses without changing the file.
+
+        This only ever refuses earlier. Where the file cannot be read this way (a lock; a passphrase
+        that does not open it), nothing is decided here and the writable open goes on to raise what
+        it raised before."""
+        try:
+            if not os.path.isfile(path) or os.path.getsize(path) == 0 or os.path.getsize(path + "-wal") == 0:
+                return
+        except OSError:
+            return  # no write-ahead log beside the file
+        uri = "file:" + urllib.parse.quote(os.path.abspath(path)) + "?mode=ro"
+        try:
+            # A short wait: a lock here means a live process, and then the writable open waits and decides.
+            conn = sqlcipher3.connect(uri, uri=True, timeout=5.0, check_same_thread=False)
+        except sqlcipher3.Error:
+            return
+        missing = object()
+        held = getattr(self, "_conn", missing)
+        self._conn = conn  # _meta and _subkey_scheme read through self._conn
+        try:
+            try:
+                escaped_pass = passphrase.replace("'", "''")
+                if memory_security:
+                    conn.execute("PRAGMA cipher_memory_security = ON;")
+                conn.execute(f"PRAGMA key = '{escaped_pass}';")
+                conn.execute("SELECT count(*) FROM sqlite_master;").fetchall()
+                created_with_a_passphrase = self._meta("kdf_salt") is not None
+            except sqlcipher3.Error:
+                return  # not readable here (or no vault_meta): the writable open decides
+            if created_with_a_passphrase:
+                self._refuse_subkeys_outside_fips()
+        finally:
+            conn.close()
+            if held is missing:
+                del self._conn
+            else:
+                self._conn = held
 
     @staticmethod
     def _discard_converted(temp_path: str) -> None:

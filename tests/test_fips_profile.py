@@ -982,6 +982,32 @@ def _journal_mode(path, passphrase=None, set_to=None):
         conn.close()
 
 
+def test_a_vault_created_with_the_requirement_opens_with_a_write_ahead_log_left_beside_it(
+    tmp_path, file_kind, fips_host
+):
+    """The control for the read-only check: it only ever refuses, and a vault the requirement
+    accepts is opened for writing afterwards, where SQLite folds the log in as it always did."""
+    live = tmp_path / "live"
+    copy = tmp_path / "copy"
+    live.mkdir()
+    copy.mkdir()
+    v = _make(live / "v.sqlite", require_fips=True)
+    try:
+        for item in live.iterdir():
+            (copy / item.name).write_bytes(item.read_bytes())
+    finally:
+        v.close()
+    path = copy / "v.sqlite"
+    assert (copy / "v.sqlite-wal").stat().st_size > 0
+    v = SQLiteMemoryVault(str(path), passphrase=PASS, auto_gate=False, require_fips=True)
+    try:
+        assert v.get("decision", "a").content == "value of A"
+        v.remember("decision", "b", "value of B", origin="user")
+        assert v.get("decision", "b").content == "value of B"
+    finally:
+        v.close()
+
+
 def _refused(path, **kwargs):
     with pytest.raises(fips.FipsRequiredError, match="was not created with FIPS required"):
         SQLiteMemoryVault(str(path), passphrase=PASS, auto_gate=False, require_fips=True, **kwargs)
@@ -1050,11 +1076,12 @@ def test_a_refused_read_only_open_leaves_the_vault_file_as_it_was(tmp_path, file
     assert _reads_a(path) == "value of A"
 
 
-def test_a_refused_open_lets_sqlite_finish_what_a_process_that_never_closed_left(
+def test_a_refused_open_leaves_the_write_ahead_log_a_process_that_never_closed_left(
     tmp_path, file_kind, fips_host
 ):
-    """docs/fips.md says this is the one thing a refused open can still change. The copy is taken
-    while the vault is open, so it holds the write-ahead log a killed process would have left."""
+    """The refusal is made on a read-only connection, which reads through the log and does not fold
+    it into the file. The copy is taken while the vault is open, so it holds the write-ahead log a
+    killed process would have left."""
     live = tmp_path / "live"
     copy = tmp_path / "copy"
     live.mkdir()
@@ -1067,17 +1094,22 @@ def test_a_refused_open_lets_sqlite_finish_what_a_process_that_never_closed_left
         v.close()
     path = copy / "v.sqlite"
     assert (copy / "v.sqlite-wal").stat().st_size > 0
+    before = _files(copy)
     _refused(path)
-    # What the documentation promises for this case: the entry, the derivation record and the
-    # journal mode are what they were. It does not promise the bytes.
+    after = _files(copy)
+    assert after["v.sqlite"] == before["v.sqlite"]
+    assert after["v.sqlite-wal"] == before["v.sqlite-wal"]  # not folded in, not truncated
+    assert set(after) - set(before) <= {"v.sqlite-shm"}
     assert _journal_mode(path, file_kind) == "wal"
     assert _reads_a(path) == "value of A"
     _refused(path)  # still a vault created without the requirement
 
 
 def test_a_refused_open_lets_sqlite_roll_back_a_journal_left_mid_transaction(tmp_path, plain_file, fips_host):
-    """The same for a file in rollback mode: the copy is taken inside a transaction of an outside
-    writer that has already written pages to the file, which is what its death would leave."""
+    """docs/fips.md says this is the one thing a refused open can still change. A file in rollback
+    mode whose writer died mid-transaction cannot be read until the journal is rolled back, so the
+    writable open judges it, and SQLite rolls it back first. The copy is taken inside a transaction
+    of an outside writer that has already written pages to the file."""
     live = tmp_path / "live"
     copy = tmp_path / "copy"
     live.mkdir()

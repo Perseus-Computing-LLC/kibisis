@@ -96,15 +96,17 @@ computes as separate HMAC calls and not as one of the provider's key derivation 
 such a vault with the requirement on is refused before Kibisis changes anything in the file: no
 entry or record is written, the schema changes an open otherwise makes to a file written by an older
 release are not made, and a file that was put in another journal mode is not switched to write-ahead
-logging. The file of a vault that was closed is byte for byte the same after the refusal (where the
-refusal is made on a read-only connection, SQLite can leave an empty `-wal` and a `-shm` file beside
-it).
+logging. The vault file is byte for byte the same after the refusal. That holds for a vault that
+was closed, and for one with a write-ahead log left beside it by a process that ended without
+closing it (a kill, a crash, or a copy taken while the vault was open): there the check is made on
+a read-only connection first, which reads through the log and leaves the log and the file as they
+are. A read-only connection can leave a `-shm` file, and an empty `-wal`, beside the vault.
 
-One thing can still change, and SQLite does it on any open that may write, a refused one included:
-work an earlier process left unfinished is finished first. A write-ahead log left by a process that
-ended without closing the vault (a kill, a crash, or a copy taken while the vault was open) is
-folded into the file and removed, and a rollback journal left in the middle of a transaction is
-rolled back and removed. The entries are the same before and after.
+One case can still change the file. Every release writes its vault in write-ahead mode; a file
+that was put in rollback mode from outside, and whose writer then ended in the middle of a
+transaction, cannot be read until its journal is rolled back. The open that may write judges it,
+and SQLite rolls the journal back and removes it before the refusal. The entries are the same
+before and after.
 
 To move its entries, open it without the requirement, `export_snapshot()`, create a new vault with
 the requirement on, and `import_snapshot()` into it.
