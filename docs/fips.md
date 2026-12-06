@@ -90,7 +90,8 @@ them; set the variable, or pass the argument.
 Their signing, digest and term keys came from HKDF-Expand, which the `cryptography` package
 computes as separate HMAC calls and not as one of the provider's key derivation services. Opening
 such a vault with the requirement on is refused before anything in the file is changed, including
-the schema changes an open otherwise makes to a file written by an older release. To move its
+the schema changes an open otherwise makes to a file written by an older release and the switch to
+write-ahead logging it makes on a file that was put in another journal mode. To move its
 entries, open it without the requirement, `export_snapshot()`, create a new vault with the
 requirement on, and `import_snapshot()` into it.
 

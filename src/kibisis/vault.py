@@ -545,7 +545,8 @@ class SQLiteMemoryVault(
                 self._refuse_keyed_records_without_salt()
                 self._refuse_unadopted_keyless_rows()
                 # With FIPS required, a vault that already has a salt and was not created with FIPS
-                # required is refused here, for the same reason: before _init_schema, so a file
+                # required was refused by _connect, before the journal mode was touched. Asked again
+                # here so the order does not rest on _connect alone: before _init_schema, so a file
                 # with an older schema is not brought up to this one and then refused, and before
                 # the a5 check below derives anything from the passphrase.
                 if self._require_fips and self._has_meta_key("kdf_salt"):
@@ -670,6 +671,18 @@ class SQLiteMemoryVault(
             # holds tables but none of ours is refused as it is (R6-1b, R6 Minor).
             try:
                 self._refuse_foreign_database()
+            except BaseException:
+                self._conn.close()
+                raise
+        if passphrase and getattr(self, "_require_fips", False):
+            # The same place for the same reason: with FIPS required, a vault that was not created
+            # with FIPS required is refused before the journal mode is switched. Every release writes
+            # its file in WAL mode, where the switch changes nothing; a file put in rollback mode from
+            # outside (PRAGMA journal_mode = delete, or a VACUUM INTO copy) would have its header
+            # rewritten by an open that then refuses it.
+            try:
+                if self._has_meta_key("kdf_salt"):
+                    self._refuse_subkeys_outside_fips()
             except BaseException:
                 self._conn.close()
                 raise

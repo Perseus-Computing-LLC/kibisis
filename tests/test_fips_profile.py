@@ -686,7 +686,7 @@ def test_with_sqlcipher_rekey_refuses_a_passphrase_the_next_open_would_refuse_be
     v.close()
 
 
-def test_the_plain_file_check_follows_the_vaults_decision_and_not_the_environment(tmp_path, plain_file, monkeypatch):
+def test_an_explicit_false_on_the_vault_wins_over_the_variable_for_the_whole_open(tmp_path, plain_file, monkeypatch):
     if fips.failures() == []:
         pytest.skip("this process is in FIPS mode")
     path = tmp_path / "v.sqlite"
@@ -699,7 +699,170 @@ def test_the_plain_file_check_follows_the_vaults_decision_and_not_the_environmen
         SQLiteMemoryVault(str(path), passphrase=PASS, auto_gate=False)
 
 
-def test_the_extension_checks_that_it_can_hash_before_it_hashes():
+def test_the_plain_file_helper_follows_the_vaults_decision_and_not_the_environment(tmp_path, plain_file, monkeypatch):
+    """Called directly: a vault reaches this helper only when it converts a file from before key
+    checks to SQLCipher, so the test above never runs it."""
+    if fips.failures() == []:
+        pytest.skip("this process is in FIPS mode")
+    path = tmp_path / "v.sqlite"
+    _make(path).close()
+    monkeypatch.setenv(fips.REQUIRE_FIPS_ENV, "1")
+    conn = sqlite3.connect(str(path))
+    conn.row_factory = sqlite3.Row
+    try:
+        salt = bytes(conn.execute("SELECT value FROM vault_meta WHERE key = 'kdf_salt'").fetchone()[0])
+        helper = SQLiteMemoryVault._plain_file_opens_under
+        assert helper(conn, PASS, salt, require_fips=False) is True
+        assert helper(conn, "another passphrase (test only)", salt, require_fips=False) is False
+        with pytest.raises(fips.FipsRequiredError):  # control: told True, this process is refused
+            helper(conn, PASS, salt, require_fips=True)
+    finally:
+        conn.close()
+
+
+def test_where_sha256_is_offered_the_extension_returns_as_before():
     """``backend::self_check`` runs before these; where SHA-256 is offered they return as before."""
     assert kibisis_native.metadata_digest(None) == hashlib.sha256(b"{}").hexdigest()
     assert len(kibisis_native.event_hash_v3(1, 1.0, "put", "c", "k", "s", "0" * 64, "0" * 64)) == 64
+
+
+_NO_SHA256_CNF = """\
+openssl_conf = openssl_init
+
+[openssl_init]
+providers = provider_sect
+alg_section = evp_properties
+
+[provider_sect]
+default = default_sect
+
+[default_sect]
+activate = 1
+
+[evp_properties]
+default_properties = fips=yes
+"""
+
+_NO_SHA256_CHILD = r"""
+import json, sys
+import kibisis_native as n
+out = {}
+def run(name, f):
+    try:
+        out[name] = ["ok", str(f())[:80]]
+    except BaseException as e:
+        out[name] = [type(e).__name__, [c.__name__ for c in type(e).__mro__], str(e)[:200]]
+run("metadata_digest", lambda: n.metadata_digest(None))
+run("event_hash_v3", lambda: n.event_hash_v3(1, 1.0, "put", "c", "k", "s", "0" * 64, "0" * 64))
+run("verify_chain", lambda: n.verify_chain([], None, b"k" * 32, False))
+run("coordinator", lambda: n.FileLeaseCoordinator(sys.argv[1]).dir())
+run("head_mac_v1", lambda: n.head_mac_v1(b"k" * 32, 1, "0" * 64))
+if hasattr(n, "aes256_gcm_seal_generated_iv"):
+    run("seal", lambda: len(n.aes256_gcm_seal_generated_iv(b"k" * 32, b"p", None)))
+print(json.dumps(out))
+"""
+
+
+def test_an_extension_that_cannot_hash_raises_and_does_not_panic(tmp_path):
+    """A real process, nothing patched: OpenSSL is told to require FIPS while only its default
+    provider is loaded, so it has no SHA-256 to give. The ``fips`` extension raises RuntimeError
+    from every function that hashes or MACs; the default extension does not use OpenSSL and
+    returns as usual."""
+    import subprocess
+    import sys
+
+    config = tmp_path / "no-sha256.cnf"
+    config.write_text(_NO_SHA256_CNF)
+    done = subprocess.run(
+        [sys.executable, "-c", _NO_SHA256_CHILD, str(tmp_path / "leases")],
+        env=dict(os.environ, OPENSSL_CONF=str(config)),
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert done.returncode == 0, done.stderr[-800:]
+    out = json.loads(done.stdout.strip().splitlines()[-1])
+    hashing = ["metadata_digest", "event_hash_v3", "verify_chain", "coordinator", "head_mac_v1"]
+    if NATIVE_IS_OPENSSL:
+        for name in hashing:
+            assert out[name][0] == "RuntimeError", (name, out[name])
+        assert out["seal"][0] != "ok", out["seal"]
+        assert "PanicException" not in {outcome[0] for outcome in out.values()}, out
+    else:
+        for name in hashing:
+            assert out[name][0] == "ok", (name, out[name])
+        assert out["metadata_digest"][1] == hashlib.sha256(b"{}").hexdigest()
+
+
+def _to_rollback_mode(path, how, passphrase=None):
+    """Put a vault file in rollback-journal mode the way a person can from outside: by pragma, or
+    by taking a ``VACUUM INTO`` copy (SQLite writes that copy in rollback mode). Returns the file."""
+    module = sqlite3
+    if passphrase is not None:
+        import sqlcipher3 as module
+    conn = module.connect(str(path))
+    try:
+        if passphrase is not None:
+            conn.execute("PRAGMA key = '%s'" % passphrase.replace("'", "''"))
+        if how == "pragma":
+            assert conn.execute("PRAGMA journal_mode = delete").fetchone()[0] == "delete"
+            return path
+        copy = path.with_name("copy.sqlite")
+        conn.execute("VACUUM INTO ?", (str(copy),))
+        return copy
+    finally:
+        conn.close()
+
+
+def _files(directory):
+    return {p.name: p.read_bytes() for p in sorted(directory.iterdir()) if p.is_file()}
+
+
+@pytest.mark.parametrize("how", ["pragma", "vacuum-into"])
+def test_a_refused_vault_in_rollback_journal_mode_is_not_switched_to_wal(tmp_path, plain_file, fips_host, how):
+    """An open switches the file to write-ahead logging, which rewrites its header. The refusal
+    comes before that too."""
+    _make(tmp_path / "v.sqlite").close()
+    path = _to_rollback_mode(tmp_path / "v.sqlite", how)
+    before = _files(tmp_path)
+    assert list(before[path.name][18:20]) == [1, 1]  # the header's write and read versions: rollback
+    with pytest.raises(fips.FipsRequiredError, match="was not created with FIPS required"):
+        SQLiteMemoryVault(str(path), passphrase=PASS, auto_gate=False, require_fips=True)
+    assert _files(tmp_path) == before
+    # Control: without the requirement the same open does switch it, so the comparison above
+    # would have seen a switch made by the refused open.
+    SQLiteMemoryVault(str(path), passphrase=PASS, auto_gate=False).close()
+    assert list(path.read_bytes()[18:20]) == [2, 2]
+
+
+def test_with_sqlcipher_a_refused_vault_in_rollback_journal_mode_is_not_switched_to_wal(tmp_path, fips_host):
+    pytest.importorskip("sqlcipher3")
+    if not vault_module._sqlcipher_available():
+        pytest.skip("sqlcipher3 is not usable here")
+    path = tmp_path / "v.sqlite"
+    _make(path).close()
+    _to_rollback_mode(path, "pragma", PASS)
+    before = _files(tmp_path)
+    with pytest.raises(fips.FipsRequiredError, match="was not created with FIPS required"):
+        SQLiteMemoryVault(str(path), passphrase=PASS, auto_gate=False, require_fips=True)
+    assert _files(tmp_path) == before
+    SQLiteMemoryVault(str(path), passphrase=PASS, auto_gate=False).close()  # control
+    assert path.read_bytes() != before[path.name]
+
+
+def test_the_member_token_command_refuses_in_one_line(monkeypatch, capsys):
+    import argparse
+
+    from kibisis import __main__ as command_line
+
+    if fips.failures() == []:
+        pytest.skip("this process is in FIPS mode")
+    monkeypatch.setenv(fips.REQUIRE_FIPS_ENV, "1")
+    assert command_line._mcp_http_token(argparse.Namespace(name="member-1")) == 2
+    shown = capsys.readouterr()
+    assert shown.out == ""
+    assert shown.err.startswith("mcp-http-token: FIPS is required") and shown.err.count("\n") == 1
+    # Control: without the variable the command prints a token and its digest.
+    monkeypatch.delenv(fips.REQUIRE_FIPS_ENV)
+    assert command_line._mcp_http_token(argparse.Namespace(name="member-1")) == 0
+    assert "members.json entry" in capsys.readouterr().out

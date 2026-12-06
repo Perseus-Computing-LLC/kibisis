@@ -292,12 +292,17 @@ def _mcp_http_serve(args: argparse.Namespace) -> int:
 
 
 def _mcp_http_token(args: argparse.Namespace) -> int:
+    from .fips import FipsRequiredError
     from .mcp_http import _MEMBER_RE, new_token, token_digest
 
     if not _MEMBER_RE.match(args.name):
         print("mcp-http-token: member name must be 1-64 of a-z 0-9 . _ - (lowercase)", file=sys.stderr)
         return 2
-    token = new_token()
+    try:
+        token = new_token()
+    except FipsRequiredError as refused:  # KIBISIS_REQUIRE_FIPS is set and the process fails the check
+        print(f"mcp-http-token: {refused}", file=sys.stderr)
+        return 2
     print(f"token  (give to {args.name} only; it is not stored): {token}")
     print(f'members.json entry: "{args.name}": "{token_digest(token)}"')
     return 0

@@ -21,14 +21,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   encryption is outside this; [docs/fips.md](docs/fips.md) says what is and is not covered.
 - `kibisis_native.crypto_backend()` and `kibisis.fips.status()` report which implementation and OpenSSL
   provider answer.
-
-### Changed
-- `rekey()` refuses a new passphrase shorter than 12 characters, the rule an open already applied. Before,
-  a vault could be rekeyed to a passphrase that every later open refused.
-- Rust: `journal::ChainError` has a new variant, `HeadMacUnavailable`. A `match` on it without a wildcard
-  arm needs one.
-- `kibisis_native.event_hash_v3`, `metadata_digest`, `verify_chain` and `FileLeaseCoordinator(...)` raise
-  `RuntimeError` when the backend cannot compute SHA-256 (possible only in a `fips` build).
 - **Spill purge with an evidence record.** `SQLiteMemoryVault.spill_purge()` and `python -m kibisis spill-purge`
   remove a value from every store inside the vault file in one operation: the value is found by entry, by
   the value itself or by a search pattern; it is tombstoned in every scope; every copy is deleted, live or
@@ -66,6 +58,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   snapshots open only in this vault, not in another vault that shares the new passphrase.
 - Snapshot files, backups and anything outside the vault file (transcripts, logs, the storage medium) are
   not tracked or touched; the record lists them as outstanding.
+
+### Changed
+- `rekey()` refuses a new passphrase shorter than 12 characters, the rule an open already applied. Before,
+  a vault could be rekeyed to a passphrase that every later open refused.
+- Rust: `journal::ChainError` has a new variant, `HeadMacUnavailable`. A `match` on it without a wildcard
+  arm needs one.
+- `kibisis_native.event_hash_v3`, `metadata_digest`, `verify_chain` and `FileLeaseCoordinator(...)` raise
+  `RuntimeError` when the backend cannot compute SHA-256 (possible only in a `fips` build).
+- `python -m kibisis mcp-http-token` exits 2 with one line when `KIBISIS_REQUIRE_FIPS` is set and the process
+  fails the check.
 
 ## [0.1.0-alpha.19] - 2026-12-01
 
