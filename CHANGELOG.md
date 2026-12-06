@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.0-alpha.21] - 2026-12-06
+
 ### Fixed
 - **A refused open under `require_fips` no longer folds a leftover write-ahead log into the vault file.**
   Where a write-ahead log is beside the file, the check for a vault that was not created with the
