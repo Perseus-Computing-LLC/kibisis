@@ -16,7 +16,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   characters, takes salts and new keys from OpenSSL's `RAND_bytes`, seals with AES-256-GCM using an IV
   generated inside the provider (same stored envelope), and derives the signing, digest and term keys as
   segments of one PBKDF2 output (`subkey_kdf = pbkdf2-segments-v1`) instead of HKDF-Expand. A vault created
-  without the requirement is refused when it is on and is moved by snapshot export and import. The default
+  without the requirement is refused when it is on and is moved by snapshot export and import. A vault file
+  opened with no passphrase is refused when it is on, with or without `allow_plaintext`. The default
   build and existing vault files are unchanged. Kibisis is not a validated module and SQLCipher's page
   encryption is outside this; [docs/fips.md](docs/fips.md) says what is and is not covered.
 - `kibisis_native.crypto_backend()` and `kibisis.fips.status()` report which implementation and OpenSSL
