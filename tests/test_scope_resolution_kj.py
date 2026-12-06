@@ -7,15 +7,20 @@ Wildcards and empty scopes stay refused.
 """
 
 import os
+import shutil
 import subprocess
 
 import pytest
 
 from kibisis.config import ConfigError, GLOBAL_SCOPE, project_scope_for, resolve_scope
 
+_needs_git = pytest.mark.skipif(shutil.which("git") is None, reason="git not installed")
+
 
 @pytest.fixture
 def repo(tmp_path):
+    if shutil.which("git") is None:
+        pytest.skip("git not installed")
     root = tmp_path / "proj"
     (root / "src" / "deep").mkdir(parents=True)
     subprocess.run(["git", "init", "-q", str(root)], check=True)
@@ -38,6 +43,7 @@ def test_every_subdirectory_of_the_checkout_agrees(repo):
     assert resolve_scope({}, cwd=str(repo / "src" / "deep")) == resolve_scope({}, cwd=str(repo))
 
 
+@_needs_git
 def test_two_checkouts_at_different_paths_get_different_scopes(tmp_path):
     a, b = tmp_path / "proj", tmp_path / "other" / "proj"
     a.mkdir(); b.mkdir(parents=True)
@@ -62,6 +68,7 @@ def test_wildcard_and_empty_are_still_refused(repo):
             resolve_scope({"KIBISIS_SCOPE": bad}, cwd=str(repo))
 
 
+@_needs_git
 def test_project_scope_is_a_valid_scope_even_for_odd_repo_names(tmp_path):
     root = tmp_path / "My Repo (v2)!"
     root.mkdir()

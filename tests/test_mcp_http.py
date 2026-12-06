@@ -273,6 +273,33 @@ class HardeningTest(unittest.TestCase):
         finally:
             self.service.inflight.release()
 
+    def test_inflight_slot_is_released_before_response_is_sent(self):
+        # Regression for #59: with max_inflight=1, the slot must be released before writing
+        # response bytes so an immediate follow-up request from the client cannot observe 503.
+        from unittest.mock import patch
+        from kibisis.mcp_http import SharedVaultHandler
+
+        observed_free = []
+        orig_send = SharedVaultHandler._send
+
+        def _recording_send(handler, status, payload=None, headers=None, member="-"):
+            if handler.server is self.httpd:
+                got = self.service.inflight.acquire(blocking=False)
+                observed_free.append((status, got))
+                if got:
+                    self.service.inflight.release()
+            return orig_send(handler, status, payload, headers, member=member)
+
+        with patch.object(SharedVaultHandler, "_send", _recording_send):
+            batch = [{"jsonrpc": "2.0", "id": i, "method": "ping"} for i in range(4)]
+            status1, _, _ = self._req("POST", "/mcp", token=self.token, body=batch)
+            self.assertEqual(status1, 400)
+            status2, _, _ = self._req(
+                "POST", "/mcp", token=self.token, body={"jsonrpc": "2.0", "id": 1, "method": "ping"}
+            )
+            self.assertEqual(status2, 200)
+        self.assertEqual(observed_free, [(400, True), (200, True)])
+
     def test_stateless_http_isolates_client_info_across_requests(self):
         status, _, _ = self._req(
             "POST",

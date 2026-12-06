@@ -290,36 +290,43 @@ class SharedVaultHandler(BaseHTTPRequestHandler):
             self.close_connection = True
             return self._send(503, {"error": "server busy"}, {"Retry-After": "1"}, member=member)
         try:
-            raw = self.rfile.read(length)
-            if len(raw) != length:
-                self.close_connection = True
-                return self._send(400, {"jsonrpc": "2.0", "id": None,
-                                        "error": {"code": -32700, "message": "Parse error: truncated request body"}},
-                                  member=member)
-            try:
-                message = parse_json_strict(raw.decode("utf-8"))
-            except (UnicodeDecodeError, ValueError) as exc:
-                return self._send(400, {"jsonrpc": "2.0", "id": None,
-                                        "error": {"code": -32700, "message": f"Parse error: {exc.__class__.__name__}"}},
-                                  member=member)
-            if isinstance(message, list):
-                if not message:
-                    return self._send(400, {"jsonrpc": "2.0", "id": None,
-                                            "error": {"code": -32600, "message": "Invalid request"}}, member=member)
-                if len(message) > self.service.config.max_batch_size:
-                    return self._send(
-                        400,
-                        {"jsonrpc": "2.0", "id": None,
-                         "error": {"code": -32600,
-                                   "message": f"Batch size exceeds limit of {self.service.config.max_batch_size}"}},
-                        member=member,
-                    )
-                replies: List[Dict[str, Any]] = [r for r in (self.service.handle(member, m) for m in message) if r]
-                return self._send(200, replies, member=member) if replies else self._send(202, member=member)
-            reply = self.service.handle(member, message)
-            return self._send(200, reply, member=member) if reply is not None else self._send(202, member=member)
+            status, payload = self._process_post_body(length, member)
         finally:
             self.service.inflight.release()
+        return self._send(status, payload, member=member)
+
+    def _process_post_body(self, length: int, member: str) -> tuple[int, Any]:
+        raw = self.rfile.read(length)
+        if len(raw) != length:
+            self.close_connection = True
+            return (
+                400,
+                {"jsonrpc": "2.0", "id": None,
+                 "error": {"code": -32700, "message": "Parse error: truncated request body"}},
+            )
+        try:
+            message = parse_json_strict(raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError) as exc:
+            return (
+                400,
+                {"jsonrpc": "2.0", "id": None,
+                 "error": {"code": -32700, "message": f"Parse error: {exc.__class__.__name__}"}},
+            )
+        if isinstance(message, list):
+            if not message:
+                return 400, {"jsonrpc": "2.0", "id": None,
+                             "error": {"code": -32600, "message": "Invalid request"}}
+            if len(message) > self.service.config.max_batch_size:
+                return (
+                    400,
+                    {"jsonrpc": "2.0", "id": None,
+                     "error": {"code": -32600,
+                               "message": f"Batch size exceeds limit of {self.service.config.max_batch_size}"}},
+                )
+            replies: List[Dict[str, Any]] = [r for r in (self.service.handle(member, m) for m in message) if r]
+            return (200, replies) if replies else (202, None)
+        reply = self.service.handle(member, message)
+        return (200, reply) if reply is not None else (202, None)
 
 
 def run_server(vault: SQLiteMemoryVault, config: HTTPConfig, host: str = "127.0.0.1", port: int = 8080) -> None:
