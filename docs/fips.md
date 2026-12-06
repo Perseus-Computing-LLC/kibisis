@@ -77,7 +77,11 @@ With the requirement on, a vault also:
   PBKDF2-HMAC-SHA256 output, and records `subkey_kdf = pbkdf2-segments-v1` in the vault. That
   record is covered by the vault's metadata MAC;
 - refuses a crypto provider passed in by the caller unless it is the built-in class itself (not a
-  subclass of it), created with the requirement on.
+  subclass of it), created with the requirement on;
+- refuses to open a vault file with no passphrase. `allow_plaintext=True` (or
+  `KIBISIS_ALLOW_PLAINTEXT=1`) does not change that: such a vault stores content unencrypted, and
+  the open raises `FipsRequiredError` before the file is touched. An in-memory vault (`:memory:`),
+  which writes no file, still opens without a passphrase.
 
 Key files and member tokens (`kibisis-keygen`, `keys.generate_keyfile`, key rotation,
 `mcp_http.new_token`) follow the variable, or their own `require_fips=True` argument: the process
@@ -123,9 +127,10 @@ against two: about twice the stretching time at open.
   `PRAGMA cipher_fips_status = 0`; it is not the commercial FIPS edition. With the requirement on,
   entry content is still sealed by the path above inside the file, and the file-level layer is
   outside what this page describes.
-- **Vaults without a passphrase.** A vault opened with `allow_plaintext=True` and no passphrase
-  stores content unencrypted and keys its journal MAC with a value that is not secret. The
-  requirement does not change that; it checks the process, not whether a key was supplied.
+- **In-memory vaults without a passphrase.** A `:memory:` vault opened with no passphrase holds
+  its content unencrypted in the process and keys its journal MAC with a value that is not
+  secret. Nothing is written to disk, and the requirement does not refuse it. A vault file
+  with no passphrase is refused (see "Requiring it").
 - **Short HMAC keys.** A FIPS provider may refuse an HMAC key shorter than 112 bits. The journal
   head MAC key is 32 bytes in every vault; a caller of `kibisis_native.head_mac_v1` with a shorter
   key gets the provider's refusal as an error. The RHEL 9 provider (3.0.7) was seen to compute a

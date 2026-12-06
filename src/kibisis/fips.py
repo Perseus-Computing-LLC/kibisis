@@ -15,6 +15,7 @@ What a vault does when FIPS is required:
   against the system OpenSSL), and ``kibisis_native`` was built with its ``fips`` feature and
   reports the provider named ``fips`` answering.
 * Refuses a passphrase shorter than :data:`MIN_PBKDF2_PASSPHRASE_CHARS` wherever one goes into PBKDF2.
+* Refuses to open a vault file with no passphrase, whether or not ``allow_plaintext`` was given.
 * Takes salts from OpenSSL's random generator (``RAND_bytes``) instead of ``os.urandom``.
 * Seals with AES-256-GCM through ``kibisis_native``, which leaves the 96-bit IV to the provider
   instead of passing one in. The stored envelope has the same fields as before.

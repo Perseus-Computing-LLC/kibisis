@@ -277,8 +277,10 @@ class SQLiteMemoryVault(
         (:mod:`kibisis.fips` lists the checks and the changes). A vault created without it is
         refused with it (:class:`kibisis.fips.FipsRequiredError`); a vault created with it opens
         with or without it. A caller-supplied ``crypto_provider`` must be an
-        :class:`AESGCMCryptoEnvelopeProvider` built with ``require_fips=True``. It does not cover
-        SQLCipher's page encryption, which is a separate library.
+        :class:`AESGCMCryptoEnvelopeProvider` built with ``require_fips=True``. A vault file opened
+        with no passphrase is refused with it, ``allow_plaintext=True`` or not (an in-memory vault,
+        which writes no file, is not). It does not cover SQLCipher's page encryption, which is a
+        separate library.
 
         ``adopt_keyless=True`` is the one way to give a passphrase to a plain file that holds content
         and no salt (a vault written without a passphrase). A keyed vault whose ``vault_meta`` and
@@ -440,6 +442,14 @@ class SQLiteMemoryVault(
             raise EncryptionRequiredError(
                 "No passphrase supplied. Set KIBISIS_PASSPHRASE_FILE (preferred) or KIBISIS_PASSPHRASE, "
                 "pass passphrase=..., or open with allow_plaintext=True to store content unencrypted."
+            )
+        if self._require_fips and passphrase is None and crypto_provider is None and on_disk:
+            # allow_plaintext accepts content stored unencrypted. The requirement does not: with no
+            # key nothing is sealed, so there would be no cryptography for the provider to do.
+            raise _fips.FipsRequiredError(
+                "FIPS is required, and this vault would be opened with no passphrase "
+                "(allow_plaintext=True): its content would be stored unencrypted. Supply a passphrase, "
+                "or open the vault without the requirement"
             )
         self.passphrase = passphrase
         self.crypto_provider = crypto_provider

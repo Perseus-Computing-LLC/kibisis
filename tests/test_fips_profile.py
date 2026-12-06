@@ -578,6 +578,60 @@ def test_open_vault_reads_the_requirement_from_the_callers_mapping(tmp_path, pla
     v.close()
 
 
+def test_a_vault_file_with_no_passphrase_is_refused_when_fips_is_required(tmp_path, fips_host, monkeypatch):
+    monkeypatch.delenv("KIBISIS_PASSPHRASE", raising=False)
+    monkeypatch.delenv(keys.ENV_FILE, raising=False)
+
+    # A new file: refused before anything is made, by the argument or by the variable.
+    path = tmp_path / "new.sqlite"
+    with pytest.raises(fips.FipsRequiredError, match="no passphrase"):
+        SQLiteMemoryVault(str(path), allow_plaintext=True, require_fips=True, auto_gate=False)
+    monkeypatch.setenv(fips.REQUIRE_FIPS_ENV, "1")
+    with pytest.raises(fips.FipsRequiredError, match="no passphrase"):
+        SQLiteMemoryVault(str(path), allow_plaintext=True, auto_gate=False)
+    monkeypatch.delenv(fips.REQUIRE_FIPS_ENV)
+    assert os.listdir(tmp_path) == []
+
+    # An existing plaintext vault: refused writable and read-only, and its directory is unchanged.
+    existing = tmp_path / "plain.sqlite"
+    v = SQLiteMemoryVault(str(existing), allow_plaintext=True, auto_gate=False)
+    v.remember("decision", "a", "stored without a key", origin="user")
+    v.close()
+    before = _files(tmp_path)
+    for kwargs in ({}, {"read_only": True}):
+        with pytest.raises(fips.FipsRequiredError, match="no passphrase"):
+            SQLiteMemoryVault(str(existing), allow_plaintext=True, require_fips=True, auto_gate=False, **kwargs)
+    assert _files(tmp_path) == before
+
+    # Control: the same call without the requirement opens and reads the entry.
+    v = SQLiteMemoryVault(str(existing), allow_plaintext=True, auto_gate=False)
+    assert v.get("decision", "a").content == "stored without a key"
+    v.close()
+
+
+def test_the_no_passphrase_refusal_leaves_the_other_cases_alone(tmp_path, plain_file, fips_host, monkeypatch):
+    monkeypatch.delenv("KIBISIS_PASSPHRASE", raising=False)
+    monkeypatch.delenv(keys.ENV_FILE, raising=False)
+
+    # Without allow_plaintext the older refusal still answers first, with its own exception.
+    from kibisis.protocols import EncryptionRequiredError
+
+    with pytest.raises(EncryptionRequiredError):
+        SQLiteMemoryVault(str(tmp_path / "a.sqlite"), require_fips=True, auto_gate=False)
+
+    # A passphrase with allow_plaintext (a plain SQLite file with sealed content) still opens.
+    v = SQLiteMemoryVault(
+        str(tmp_path / "b.sqlite"), passphrase=PASS, allow_plaintext=True, require_fips=True, auto_gate=False
+    )
+    v.remember("decision", "a", "value of A", origin="user")
+    assert v.get("decision", "a").content == "value of A"
+    v.close()
+
+    # An in-memory vault writes no file and is not refused.
+    v = SQLiteMemoryVault(":memory:", require_fips=True, auto_gate=False)
+    v.close()
+
+
 def test_open_vault_passes_the_requirement_on_to_the_vault(tmp_path, plain_file, fips_host):
     from kibisis.config import open_vault
 
