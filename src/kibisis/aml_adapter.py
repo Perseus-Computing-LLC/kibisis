@@ -1069,9 +1069,9 @@ class AMLHandler(BaseHTTPRequestHandler):
                     if not isinstance(body, dict):
                         raise ContractError(422, "body must be a JSON object")
                 result = getattr(self.aml.service, op)(body)
-                status = self._send(200, result)
             finally:
                 self.aml.inflight.release()
+            status = self._send(200, result)
         except ContractError as exc:
             status = self._reply(exc.status, {"error": exc.message})
             if self._body_unread:

@@ -228,7 +228,51 @@ def test_attack_discriminator_is_defeated_by_blanking_the_envelope(tmp_path):
 
 
 def _drop_column(c, table, column):
-    c.execute(f"ALTER TABLE {table} DROP COLUMN {column}")
+    """Drop a column via table rebuild so the fixture works on SQLite < 3.35 (e.g. RHEL/UBI 9's 3.34.1)."""
+    cols = [r[1] for r in c.execute(f"PRAGMA table_info({table})").fetchall()]
+    assert column in cols, f"{table}.{column} not found in {cols}"
+    keep = [col for col in cols if col != column]
+    ddl = c.execute("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?", (table,)).fetchone()[0]
+    body = ddl[ddl.index("(") + 1 : ddl.rindex(")")]
+    parts, buf, depth, quote = [], [], 0, None
+    for ch in body:
+        if quote is not None:
+            buf.append(ch)
+            if ch == quote:
+                quote = None
+        elif ch in ("'", '"'):
+            quote = ch
+            buf.append(ch)
+        elif ch == "(":
+            depth += 1
+            buf.append(ch)
+        elif ch == ")":
+            depth -= 1
+            buf.append(ch)
+        elif ch == "," and depth == 0:
+            parts.append("".join(buf))
+            buf = []
+        else:
+            buf.append(ch)
+    if buf:
+        parts.append("".join(buf))
+    kept_parts = [p for p in parts if not (p.strip().split() and p.strip().split()[0].strip('"`[]') == column)]
+    assert len(kept_parts) == len(parts) - 1, f"failed to drop {column} from {table} DDL: {ddl}"
+    indexes = [
+        r[0]
+        for r in c.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'index' AND tbl_name = ? AND sql IS NOT NULL",
+            (table,),
+        ).fetchall()
+    ]
+    tmp = f"__drop_col_{table}"
+    col_list = ", ".join(keep)
+    c.execute(f"CREATE TABLE {tmp} ({', '.join(kept_parts)})")
+    c.execute(f"INSERT INTO {tmp} ({col_list}) SELECT {col_list} FROM {table}")
+    c.execute(f"DROP TABLE {table}")
+    c.execute(f"ALTER TABLE {tmp} RENAME TO {table}")
+    for idx_sql in indexes:
+        c.execute(idx_sql)
 
 
 def _scrub_schema(c):
@@ -271,8 +315,8 @@ SCRUBS = {
     "journal_deleted": ["DELETE FROM audit_journal"],
     "journal_put_events_deleted": ["DELETE FROM audit_journal WHERE action IN ('put', 'update')"],
     "audit_head_dropped": ["DROP TABLE audit_head"],
-    "format_column_dropped": ["ALTER TABLE audit_journal DROP COLUMN format"],
-    "tombstone_mac_column_dropped": ["ALTER TABLE rejected_value_tombstones DROP COLUMN tombstone_mac"],
+    "format_column_dropped": ["@drop:audit_journal:format"],
+    "tombstone_mac_column_dropped": ["@drop:rejected_value_tombstones:tombstone_mac"],
     "schema_scrubbed": ["@schema"],
     "schema_scrubbed_rows_plaintext": [
         "@schema", "UPDATE entities SET is_encrypted = 0, encrypted_envelope_json = NULL, tenant_sig = NULL"],
@@ -302,6 +346,9 @@ def test_attack_every_single_witness_scrub_and_the_full_scrub_are_refused(tmp_pa
             _scrub_schema(c)
         elif step == "@rechain":
             _legacy_rechain_without_format(c)
+        elif step.startswith("@drop:"):
+            _, tbl, col = step.split(":")
+            _drop_column(c, tbl, col)
         else:
             c.execute(step)
     c.commit()
