@@ -1119,8 +1119,11 @@ class SearchRecallMixin:
                     self._create_index_queue(cursor, "DELETE FROM entities_search WHERE rowid = old.id; ")
                     # A file converted to SQLCipher may carry the keyed term index of its plain days: the
                     # FTS5 index replaces it.
+                    had_term_index = self._meta("term_index_format") is not None
                     self._drop_term_index(cursor)
                     self._set_meta(cursor, "search_index_format", SEARCH_INDEX_FORMAT)
+                    if had_term_index:
+                        self._write_meta_mac(cursor)  # term_index_format is one of the values the meta MAC covers
             except _OPERATIONAL_ERRORS as exc:
                 text = str(exc).lower()
                 if not any(s in text for s in ("no such module", "unrecognized option", "contentless")):

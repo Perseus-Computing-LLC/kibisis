@@ -7,6 +7,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **A keyed vault converted from plain SQLite to SQLCipher keeps opening after the conversion (#51).**
+  The open that converts the file replaces its keyed term index with the FTS5 index and deletes
+  `term_index_format`, one of the values the meta MAC covers, without signing the MAC again
+  (`_ensure_search_index` in `src/kibisis/_vault_search.py`). The converting open read normally, and every
+  later open was refused because the meta MAC no longer matched. The MAC is now signed again in the same
+  transaction, as the `term_index=False` path already did. A regression test creates a vault without
+  SQLCipher, converts it, and opens it twice more.
+- **A file with no salt that carries a keyed record with a NULL value is refused, not opened as a new
+  vault (#56).** `_refuse_keyed_records_without_salt` (`src/kibisis/_vault_crypto.py`) asked for
+  `key_check`, `meta_mac` and `integrity_format` by value, so a row whose value is NULL (only a file
+  writer that recreated `vault_meta` without its NOT NULL constraint makes one) read as absent and an
+  empty file with such rows opened with a passphrase as a new vault. It now asks by row: those rows are
+  refused like rows with a value ("salt was removed"), read-only or writable, with or without
+  `adopt_keyless`, and the file is left unchanged. A `subkey_kdf` row with a NULL value keeps the
+  0.1.0-alpha.22 behaviour (refused without `adopt_keyless`, named in the `migrate` event with it).
+- **Racing first opens of a new plain-file vault no longer fail with `duplicate column name` (#57).**
+  `_init_schema` (`src/kibisis/vault.py`) read each table's columns and then added the missing ones with
+  `ALTER TABLE ... ADD COLUMN`, each statement in its own transaction; openers creating the same new file
+  at once all saw a column missing and all but the first failed. When a column is missing, the write
+  lock is now taken (`BEGIN IMMEDIATE`, held until the schema commits) and the columns are read again
+  under it, so the opener that comes second sees what the first added. A vault whose schema is complete
+  is only read, as before, so an open is still not held up by a writer in another process. Measured with
+  six threads, one connection each, 150 new files: 53 of 900 opens failed with `duplicate column name`
+  before, none after. `database is locked` from the journal-mode switch in `_configure_db`, which runs
+  before the schema, is a separate race and is not changed by this fix.
+
 ## [0.1.0-alpha.22] - 2026-12-06
 
 ### Fixed

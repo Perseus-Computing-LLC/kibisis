@@ -213,17 +213,24 @@ class EntryIntegrityMixin:
         if self._has_meta_key("kdf_salt"):
             return
         keyed: List[str] = []
-        if (
-            self._has_meta_key("integrity_format") or self._has_meta_key("key_check")
-            or self._has_meta_key("meta_mac") or self._has_meta_key(_fips.SUBKEY_KDF_META)
-        ):
+        if self._table_exists("vault_meta"):
+            # Asked by row, not by value (#56): a key_check, meta_mac or integrity_format row whose value
+            # is NULL (vault_meta recreated without its NOT NULL constraint) is a keyed record all the
+            # same. A subkey_kdf row with a NULL value is left to _vault_salt and the keyless-adoption
+            # door, which name it (#55).
             rows = self._conn.execute(
-                "SELECT key FROM vault_meta WHERE key IN ('key_check', 'meta_mac', 'integrity_format', 'subkey_kdf')"
+                "SELECT key, value IS NULL FROM vault_meta "
+                "WHERE key IN ('key_check', 'meta_mac', 'integrity_format', 'subkey_kdf')"
             ).fetchall()
-            present = {r[0] for r in rows}
-            keyed = [k for k in ("key_check", "meta_mac", _fips.SUBKEY_KDF_META) if k in present]
-            if "integrity_format" in present and self._integrity_format_record() >= 2:
-                keyed.append("integrity_format >= 2")
+            null_valued = {r[0]: bool(r[1]) for r in rows}
+            keyed = [k for k in ("key_check", "meta_mac") if k in null_valued]
+            if null_valued.get(_fips.SUBKEY_KDF_META) is False:
+                keyed.append(_fips.SUBKEY_KDF_META)
+            if "integrity_format" in null_valued:
+                if null_valued["integrity_format"]:
+                    keyed.append("integrity_format (NULL)")
+                elif self._integrity_format_record() >= 2:
+                    keyed.append("integrity_format >= 2")
         if sealed_rows and self._table_exists("entities"):
             sealed = self._conn.execute(
                 "SELECT count(*) FROM entities WHERE is_encrypted IS NOT 0 "
@@ -335,8 +342,8 @@ class EntryIntegrityMixin:
                 # A vault created with FIPS required: the salt comes from OpenSSL's random generator,
                 # and the record of how its integrity keys are derived is written with it.
                 salt = _fips.random_bytes(16)
-                # Asked by row, not by value: _refuse_keyed_records_without_salt reads a row whose value
-                # is NULL as absent, so a file can reach this line already holding one.
+                # Asked by row, not by value: _refuse_keyed_records_without_salt reads a subkey_kdf row
+                # whose value is NULL as absent, so a file can reach this line already holding one.
                 held = cursor.execute(
                     "SELECT 1 FROM vault_meta WHERE key = ?", (_fips.SUBKEY_KDF_META,)
                 ).fetchone() is not None
