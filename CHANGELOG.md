@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.0-alpha.23] - 2026-12-07
+
 ### Fixed
 - **A keyed vault converted from plain SQLite to SQLCipher keeps opening after the conversion (#51).**
   The open that converts the file replaces its keyed term index with the FTS5 index and deletes
