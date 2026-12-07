@@ -8,6 +8,9 @@ must keep opening after the conversion: the conversion drops the term index and 
 ROW is a keyed vault whose salt was removed, whatever the row's value: a row whose value is NULL
 (only a file writer that recreated ``vault_meta`` without its NOT NULL constraint makes one) is
 refused like one with a value, not opened as a new vault.
+
+#57: openers racing to create the same new plain-file vault each add the schema's later columns
+(``ALTER TABLE ... ADD COLUMN``) once between them, not once each.
 """
 
 import sqlite3
@@ -143,3 +146,53 @@ def test_issue56_control_empty_saltless_file_still_opens_as_a_new_vault(tmp_path
         assert v.verify_audit_chain() is True
     finally:
         v.close()
+
+
+# --- #57 ---------------------------------------------------------------------------------------
+
+RACE_THREADS = 6
+RACE_ROUNDS = 40  # ~25% of rounds failed on the unfixed tree; 40 rounds take ~10 s
+
+
+def test_issue57_racing_first_opens_of_a_new_plain_file_vault_add_each_column_once(tmp_path, plain_file):
+    """Six openers, one connection each, create the same new file at once, 40 times over. Each used
+    to read the table's columns, see one missing and add it; the second ALTER failed with
+    ``duplicate column name``. ``database is locked`` raised by the journal-mode switch in
+    ``_configure_db`` (before the schema is touched) is a separate, pre-existing race and is only
+    counted here, not asserted on."""
+    import threading
+
+    failures = []
+    locked = 0
+    for r in range(RACE_ROUNDS):
+        path = str(tmp_path / f"race{r}.sqlite")
+        barrier = threading.Barrier(RACE_THREADS)
+        errors = []
+
+        def opener(path=path, barrier=barrier, errors=errors):
+            try:
+                barrier.wait(timeout=30)
+                SQLiteMemoryVault(path, passphrase=PASS, auto_gate=False).close()
+            except Exception as exc:  # noqa: BLE001 - collected and asserted on below
+                errors.append(exc)
+
+        threads = [threading.Thread(target=opener, daemon=True) for _ in range(RACE_THREADS)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=60)
+        assert not any(t.is_alive() for t in threads), f"round {r}: an opener did not finish"
+        for exc in errors:
+            if isinstance(exc, sqlite3.OperationalError) and str(exc) == "database is locked":
+                locked += 1
+            else:
+                failures.append(f"round {r}: {type(exc).__name__}: {exc}")
+        # Whatever the race did, the file is one complete vault that opens.
+        v = SQLiteMemoryVault(path, passphrase=PASS, auto_gate=False)
+        try:
+            cols = {row[1] for row in v._conn.execute("PRAGMA table_info(rejected_value_tombstones)")}
+            assert {"sealed_digests", "origin_class", "tombstone_mac"} <= cols
+            assert "format" in {row[1] for row in v._conn.execute("PRAGMA table_info(audit_journal)")}
+        finally:
+            v.close()
+    assert failures == [], f"{len(failures)} failed opens (and {locked} 'database is locked'): {failures[:5]}"

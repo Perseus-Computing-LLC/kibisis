@@ -1247,6 +1247,20 @@ class SQLiteMemoryVault(
             self._conn.execute("PRAGMA synchronous = FULL")
         self._conn.execute("PRAGMA foreign_keys = ON")
 
+    def _columns_to_extend(self, table: str, wanted: Tuple[str, ...]) -> set:
+        """The columns ``table`` has, read so that the caller may add the ``wanted`` ones it lacks (#57).
+
+        When one is missing, the write lock is taken (``BEGIN IMMEDIATE``, held until ``_init_schema``
+        commits) and the columns are read again under it: openers racing to create the same new file
+        each saw a column missing and added it, and every ALTER TABLE after the first failed with
+        ``duplicate column name``. A vault whose schema is complete is only read, as before, so an
+        open is not held up by a writer in another process."""
+        cols = {r[1] for r in self._conn.execute(f"PRAGMA table_info({table})").fetchall()}
+        if set(wanted) <= cols or self._conn.in_transaction:
+            return cols
+        self._conn.execute("BEGIN IMMEDIATE")
+        return {r[1] for r in self._conn.execute(f"PRAGMA table_info({table})").fetchall()}
+
     def _init_schema(self) -> None:
         with self._conn:
             self._conn.execute(
@@ -1279,9 +1293,10 @@ class SQLiteMemoryVault(
             )
 
             # Migration for pre-existing tables lacking columns
-            cursor = self._conn.cursor()
-            cursor.execute("PRAGMA table_info(entities)")
-            cols = {row["name"] for row in cursor.fetchall()}
+            cols = self._columns_to_extend("entities", (
+                "is_encrypted", "encrypted_envelope_json", "scope", "epistemic_state", "valid_from", "valid_until",
+                "tenant_sig", "supersedes", "superseded_by", "origin", "source_ref", "confidence",
+            ))
             if "is_encrypted" not in cols:
                 self._conn.execute("ALTER TABLE entities ADD COLUMN is_encrypted INTEGER NOT NULL DEFAULT 0")
             if "encrypted_envelope_json" not in cols:
@@ -1383,8 +1398,10 @@ class SQLiteMemoryVault(
                 )
                 """
             )
-            cursor.execute("PRAGMA table_info(rejected_value_tombstones)")
-            tomb_cols = {row["name"] for row in cursor.fetchall()}
+            tomb_cols = self._columns_to_extend(
+                "rejected_value_tombstones",
+                ("canonical_sha256", "scope", "sealed_digests", "origin_class", "tombstone_mac"),
+            )
             if "canonical_sha256" not in tomb_cols:
                 self._conn.execute("ALTER TABLE rejected_value_tombstones ADD COLUMN canonical_sha256 TEXT NOT NULL DEFAULT ''")
             if "scope" not in tomb_cols:
@@ -1452,7 +1469,7 @@ class SQLiteMemoryVault(
                 """
             )
             # Journal rows written before the column existed used the legacy layout (format 2 at most).
-            journal_cols = {r[1] for r in self._conn.execute("PRAGMA table_info(audit_journal)").fetchall()}
+            journal_cols = self._columns_to_extend("audit_journal", ("format",))
             if "format" not in journal_cols:
                 self._conn.execute("ALTER TABLE audit_journal ADD COLUMN format INTEGER NOT NULL DEFAULT 2")
             # One row: the sequence and hash of the newest event, signed. Updated with every append.

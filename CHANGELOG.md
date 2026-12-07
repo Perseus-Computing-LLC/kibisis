@@ -23,6 +23,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   refused like rows with a value ("salt was removed"), read-only or writable, with or without
   `adopt_keyless`, and the file is left unchanged. A `subkey_kdf` row with a NULL value keeps the
   0.1.0-alpha.22 behaviour (refused without `adopt_keyless`, named in the `migrate` event with it).
+- **Racing first opens of a new plain-file vault no longer fail with `duplicate column name` (#57).**
+  `_init_schema` (`src/kibisis/vault.py`) read each table's columns and then added the missing ones with
+  `ALTER TABLE ... ADD COLUMN`, each statement in its own transaction; openers creating the same new file
+  at once all saw a column missing and all but the first failed. When a column is missing, the write
+  lock is now taken (`BEGIN IMMEDIATE`, held until the schema commits) and the columns are read again
+  under it, so the opener that comes second sees what the first added. A vault whose schema is complete
+  is only read, as before, so an open is still not held up by a writer in another process. Measured with
+  six threads, one connection each, 150 new files: 53 of 900 opens failed with `duplicate column name`
+  before, none after. `database is locked` from the journal-mode switch in `_configure_db`, which runs
+  before the schema, is a separate race and is not changed by this fix.
 
 ## [0.1.0-alpha.22] - 2026-12-06
 
