@@ -66,11 +66,8 @@ fn fields<'a>(v: &'a Value, metadata_json: Option<&'a str>) -> EventFields<'a> {
 #[test]
 fn vector_file_header_matches_the_crate() {
     let data = load();
-    assert_eq!(
-        data["journal_format"].as_u64().unwrap(),
-        u64::from(JOURNAL_FORMAT)
-    );
-    assert_eq!(JOURNAL_FORMAT, 3);
+    assert_eq!(data["journal_format"].as_u64().unwrap(), 3);
+    assert_eq!(JOURNAL_FORMAT, 4);
     assert_eq!(
         data["head_mac_domain"].as_str().unwrap().as_bytes(),
         HEAD_MAC_DOMAIN
@@ -182,6 +179,11 @@ fn chain() -> (Vec<AuditEvent>, JournalHead, Vec<u8>) {
                 author_id: opt_s(v, "author_id").map(str::to_string),
                 metadata_json: canonical_metadata(v),
                 format: v["format"].as_u64().unwrap() as u8,
+                commitment_salt: None,
+                locator_commitment: None,
+                value_commitment: None,
+                meta_commitment: None,
+                redacted: false,
             }
         })
         .collect::<Vec<_>>();

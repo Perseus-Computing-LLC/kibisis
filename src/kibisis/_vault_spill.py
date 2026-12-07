@@ -442,6 +442,8 @@ class SpillPurgeMixin:
         dense_caches: Iterable[Union[str, Path]] = (),
         evidence_path: Optional[Union[str, Path]] = None,
         origin: Optional[str] = None,
+        redact_journal: bool = True,
+        redaction_signing_key: Optional[bytes] = None,
     ) -> Dict[str, Any]:
         """Remove values from every store inside the vault file and return the evidence record.
 
@@ -513,6 +515,39 @@ class SpillPurgeMixin:
                         author_id=author_id, content=value, scope="*", origin=origin,
                     )
                     digests.append(val_hash)
+
+                if redact_journal and (names or digests or pattern is not None):
+                    compiled = re.compile(pattern) if pattern is not None else None
+                    digest_set = set(digests)
+                    seqs_to_redact: List[int] = []
+                    for jr in cursor.execute(
+                        "SELECT sequence, action, scope, category, key, value_sha256, metadata_json "
+                        "FROM audit_journal WHERE redacted = 0"
+                    ).fetchall():
+                        if jr["action"] == "tombstone" and jr["category"] == SPILL_CATEGORY:
+                            continue
+                        if (
+                            (jr["scope"], jr["category"], jr["key"]) in names
+                            or jr["value_sha256"] in digest_set
+                            or (
+                                compiled is not None
+                                and (
+                                    compiled.search(jr["category"] or "")
+                                    or compiled.search(jr["key"] or "")
+                                    or compiled.search(jr["metadata_json"] or "")
+                                )
+                            )
+                        ):
+                            seqs_to_redact.append(int(jr["sequence"]))
+                    if seqs_to_redact:
+                        self._redact_journal_rows_in_tx(
+                            cursor,
+                            incident_id=incident_id,
+                            author_id=author_id,
+                            sequences=seqs_to_redact,
+                            cause="spill_purge",
+                            redaction_signing_key=redaction_signing_key,
+                        )
 
             # Erase: indexes rebuilt, write-ahead log truncated, free pages gone.
             self.scrub()

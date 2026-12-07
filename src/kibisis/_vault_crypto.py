@@ -1099,7 +1099,7 @@ class EntryIntegrityMixin:
         expected: Dict[Tuple[str, str, str, str], Tuple[int, Optional[str]]] = {}
         for ev in self._conn.execute(
             "SELECT sequence, action, category, key, scope, value_sha256, metadata_json FROM audit_journal "
-            "WHERE action IN ('tombstone', 'tombstone_lifted') ORDER BY sequence ASC"
+            "WHERE action IN ('tombstone', 'tombstone_lifted') AND COALESCE(redacted, 0) = 0 ORDER BY sequence ASC"
         ).fetchall():
             ident = (ev["category"], ev["key"], ev["value_sha256"], ev["scope"])
             try:
@@ -1358,15 +1358,40 @@ class EntryIntegrityMixin:
                 metadata = json.loads(ev["metadata_json"] or "{}")
                 if _rekey_metadata(metadata, digest_key) or value != ev["value_sha256"]:
                     counts["journal_events_rekeyed"] += 1
-                event_hash = _event_hash(
-                    ev["sequence"], ev["timestamp"], ev["action"], ev["category"], ev["key"], ev["scope"],
-                    value, prev_hash, ev["author_id"], metadata, fmt=ev["format"],
-                )
-                cursor.execute(
-                    "UPDATE audit_journal SET value_sha256 = ?, prev_hash = ?, event_hash = ?, metadata_json = ? "
-                    "WHERE sequence = ?",
-                    (value, prev_hash, event_hash, json.dumps(metadata, sort_keys=True), ev["sequence"]),
-                )
+                if int(ev["format"] or 1) == 4:
+                    from ._vault_audit import (
+                        _canonical_metadata_json,
+                        _event_hash_v4,
+                        _locator_commitment_v4,
+                        _meta_commitment_v4,
+                        _value_commitment_v4,
+                    )
+                    meta_json = _canonical_metadata_json(metadata)
+                    salt_bytes = _fips.random_bytes(32) if getattr(self, "_require_fips", False) else os.urandom(32)
+                    salt_hex = salt_bytes.hex()
+                    loc_c = _locator_commitment_v4(salt_hex, ev["scope"], ev["category"], ev["key"])
+                    val_c = _value_commitment_v4(salt_hex, value)
+                    meta_c = _meta_commitment_v4(salt_hex, meta_json)
+                    event_hash = _event_hash_v4(
+                        ev["sequence"], ev["timestamp"], ev["action"], ev["scope"],
+                        loc_c, val_c, prev_hash, ev["author_id"], meta_c,
+                    )
+                    cursor.execute(
+                        "UPDATE audit_journal SET value_sha256 = ?, prev_hash = ?, event_hash = ?, "
+                        "metadata_json = ?, commitment_salt = ?, locator_commitment = ?, "
+                        "value_commitment = ?, meta_commitment = ? WHERE sequence = ?",
+                        (value, prev_hash, event_hash, meta_json, salt_hex, loc_c, val_c, meta_c, ev["sequence"]),
+                    )
+                else:
+                    event_hash = _event_hash(
+                        ev["sequence"], ev["timestamp"], ev["action"], ev["category"], ev["key"], ev["scope"],
+                        value, prev_hash, ev["author_id"], metadata, fmt=ev["format"],
+                    )
+                    cursor.execute(
+                        "UPDATE audit_journal SET value_sha256 = ?, prev_hash = ?, event_hash = ?, metadata_json = ? "
+                        "WHERE sequence = ?",
+                        (value, prev_hash, event_hash, json.dumps(metadata, sort_keys=True), ev["sequence"]),
+                    )
                 prev_hash = event_hash
             if events:
                 # The chain was rewritten under this vault's keys, so its head must be too, before the

@@ -32,7 +32,8 @@ def _ids(path: str) -> List[str]:
 
 
 def test_vector_file_header(vectors):
-    assert vectors["journal_format"] == JOURNAL_FORMAT == 3
+    assert vectors["journal_format"] == 3
+    assert JOURNAL_FORMAT == 4
     assert vectors["head_mac_domain"] == "kibisis audit head v1:"
     assert len(vectors["events"]) >= 12
     names = [e["name"] for e in vectors["events"]]
@@ -45,7 +46,7 @@ def test_event_hash_and_head_mac_rederive(vectors, name):
     key = bytes.fromhex(v["signing_key_hex"])
     got = _event_hash(
         v["sequence"], v["timestamp"], v["action"], v["category"], v["key"], v["scope"], v["value_sha256"],
-        v["prev_hash"], v["author_id"], v["metadata"], fmt=JOURNAL_FORMAT,
+        v["prev_hash"], v["author_id"], v["metadata"], fmt=3,
     )
     assert got == v["event_hash"]
     assert _head_mac(key, v["sequence"], got) == v["head_mac"]

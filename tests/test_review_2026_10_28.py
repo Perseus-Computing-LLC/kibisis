@@ -308,11 +308,11 @@ def _journal_vault(tmp_path):
 def test_event_hash_has_unambiguous_field_boundaries_and_covers_metadata():
     from kibisis.vault import JOURNAL_FORMAT, _event_hash
 
-    assert JOURNAL_FORMAT == 3
+    assert JOURNAL_FORMAT == 4
     zero = "0" * 64
-    assert _event_hash(1, 1.0, "put", "a:b", "c", "s", "", zero, None) != _event_hash(1, 1.0, "put", "a", "b:c", "s", "", zero, None)
-    assert _event_hash(1, 1.0, "put", "a", "b", "s", "", zero, None, {"reviewer": "alice"}) != _event_hash(
-        1, 1.0, "put", "a", "b", "s", "", zero, None, {"reviewer": "mallory"}
+    assert _event_hash(1, 1.0, "put", "a:b", "c", "s", "", zero, None, fmt=3) != _event_hash(1, 1.0, "put", "a", "b:c", "s", "", zero, None, fmt=3)
+    assert _event_hash(1, 1.0, "put", "a", "b", "s", "", zero, None, {"reviewer": "alice"}, fmt=3) != _event_hash(
+        1, 1.0, "put", "a", "b", "s", "", zero, None, {"reviewer": "mallory"}, fmt=3
     )
     # The legacy layout is still reproducible for rows written under it.
     legacy = _event_hash(1, 1.0, "put", "a:b", "c", "s", "", zero, None, fmt=2)
@@ -379,9 +379,9 @@ def test_legacy_format_rows_still_verify_and_new_rows_anchor(tmp_path):
             )
             prev = h
         v._conn.execute("DELETE FROM audit_head")
-    # This vault's floor is 3 (it never held legacy rows): the rewritten rows are refused.
+    # This vault's floor is 4 (it never held legacy rows): the rewritten rows are refused.
     assert not v.verify_audit_chain()
-    assert "below this vault's floor 3" in v.last_chain_error
+    assert "below this vault's floor 4" in v.last_chain_error
     # As the upgrade of a vault that did hold them would have left it: floor 2, head signed for the last row.
     with v._conn:
         v._set_meta(v._conn, "journal_format_floor", 2)
@@ -391,7 +391,7 @@ def test_legacy_format_rows_still_verify_and_new_rows_anchor(tmp_path):
     assert all(e.format == 2 for e in v.list_audit_events(limit=100))
     v.put("c", "new", "appended by the current version")
     events = v.list_audit_events(limit=100)
-    assert events[-1].format == 3 and events[-2].format == 2
+    assert events[-1].format == 4 and events[-2].format == 2
     assert v.verify_audit_chain()
     head = v._conn.execute("SELECT sequence, event_hash FROM audit_head").fetchone()
     assert (head["sequence"], head["event_hash"]) == (events[-1].sequence, events[-1].event_hash)

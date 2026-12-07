@@ -1458,7 +1458,13 @@ class SQLiteMemoryVault(
                     prev_hash TEXT NOT NULL,
                     event_hash TEXT NOT NULL,
                     author_id TEXT,
-                    metadata_json TEXT NOT NULL DEFAULT '{}'
+                    metadata_json TEXT NOT NULL DEFAULT '{}',
+                    format INTEGER NOT NULL DEFAULT 4,
+                    commitment_salt TEXT,
+                    locator_commitment TEXT,
+                    value_commitment TEXT,
+                    meta_commitment TEXT,
+                    redacted INTEGER NOT NULL DEFAULT 0
                 )
                 """
             )
@@ -1469,9 +1475,46 @@ class SQLiteMemoryVault(
                 """
             )
             # Journal rows written before the column existed used the legacy layout (format 2 at most).
-            journal_cols = self._columns_to_extend("audit_journal", ("format",))
+            journal_cols = self._columns_to_extend(
+                "audit_journal",
+                (
+                    "format",
+                    "commitment_salt",
+                    "locator_commitment",
+                    "value_commitment",
+                    "meta_commitment",
+                    "redacted",
+                ),
+            )
             if "format" not in journal_cols:
                 self._conn.execute("ALTER TABLE audit_journal ADD COLUMN format INTEGER NOT NULL DEFAULT 2")
+            if "commitment_salt" not in journal_cols:
+                self._conn.execute("ALTER TABLE audit_journal ADD COLUMN commitment_salt TEXT")
+            if "locator_commitment" not in journal_cols:
+                self._conn.execute("ALTER TABLE audit_journal ADD COLUMN locator_commitment TEXT")
+            if "value_commitment" not in journal_cols:
+                self._conn.execute("ALTER TABLE audit_journal ADD COLUMN value_commitment TEXT")
+            if "meta_commitment" not in journal_cols:
+                self._conn.execute("ALTER TABLE audit_journal ADD COLUMN meta_commitment TEXT")
+            if "redacted" not in journal_cols:
+                self._conn.execute("ALTER TABLE audit_journal ADD COLUMN redacted INTEGER NOT NULL DEFAULT 0")
+            # Signed redaction records for legacy (format 1-3) journal rows whose clear-text fields
+            # were hashed directly into event_hash before format 4 salted commitments existed.
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS audit_redactions (
+                    sequence INTEGER PRIMARY KEY,
+                    original_format INTEGER NOT NULL,
+                    original_event_hash TEXT NOT NULL,
+                    incident_id TEXT NOT NULL,
+                    author_id TEXT,
+                    redacted_at REAL NOT NULL,
+                    hmac_mac TEXT NOT NULL,
+                    sig_scheme TEXT,
+                    signature BLOB
+                )
+                """
+            )
             # One row: the sequence and hash of the newest event, signed. Updated with every append.
             self._conn.execute(
                 """
