@@ -463,6 +463,109 @@ def _redact_journal(args: argparse.Namespace) -> int:
     return 0
 
 
+def _merge(args: argparse.Namespace) -> int:
+    """Principal-only symmetric 3-way merge of two Kibisis vaults."""
+    import re
+    from .vault import merge_vaults
+
+    if not args.dry_run:
+        try:
+            require_terminal("merge")
+        except NotInteractive as exc:
+            print(f"refused: {exc} (merge is run by a person at a terminal; use --dry-run to preview)", file=sys.stderr)
+            return 3
+    try:
+        target = open_vault(args.target)
+    except (ConfigError, EncryptionRequiredError, FipsRequiredError, ValueError, PermissionError) as exc:
+        print(f"refused (target): {cli_refusal_text(exc)}", file=sys.stderr)
+        return 2
+    try:
+        source = open_vault(args.source)
+    except (ConfigError, EncryptionRequiredError, FipsRequiredError, ValueError, PermissionError) as exc:
+        target.close()
+        print(f"refused (source): {cli_refusal_text(exc)}", file=sys.stderr)
+        return 2
+    try:
+        author = re.sub(r"[^A-Za-z0-9._:@-]", "_", account_identity())[:128] or "operator"
+        key_bytes = Path(args.redaction_key).read_bytes() if args.redaction_key else None
+        if args.bidirectional:
+            rep_t, rep_s = merge_vaults(
+                target, source, scope=args.scope, author_id=author, origin="user",
+                dry_run=args.dry_run, redaction_signing_key=key_bytes,
+            )
+            print(json.dumps({"target": rep_t, "source": rep_s}, indent=2, sort_keys=True))
+        else:
+            rep = target.merge_from(
+                source, scope=args.scope, author_id=author, origin="user",
+                dry_run=args.dry_run, redaction_signing_key=key_bytes,
+            )
+            print(json.dumps(rep, indent=2, sort_keys=True))
+    except (ValueError, PermissionError, OSError) as exc:
+        print(f"refused: {cli_refusal_text(exc)}", file=sys.stderr)
+        return 2
+    finally:
+        target.close()
+        source.close()
+    return 0
+
+
+def _conflicts(args: argparse.Namespace) -> int:
+    """Inspect or resolve open merge conflicts in a Kibisis vault."""
+    import re
+
+    try:
+        vault = open_vault(args.db)
+    except (ConfigError, EncryptionRequiredError, FipsRequiredError, ValueError, PermissionError) as exc:
+        print(f"refused: {cli_refusal_text(exc)}", file=sys.stderr)
+        return 2
+    try:
+        if args.resolve:
+            try:
+                require_terminal("conflicts --resolve")
+            except NotInteractive as exc:
+                print(f"refused: {exc} (conflict resolution is run by a person at a terminal)", file=sys.stderr)
+                return 3
+            author = re.sub(r"[^A-Za-z0-9._:@-]", "_", account_identity())[:128] or "operator"
+            res = vault.resolve_merge_conflict(
+                args.resolve,
+                decision=args.decision,
+                author_id=author,
+                origin="user",
+                merged_content=args.merged_content,
+                note=args.note,
+            )
+            print(json.dumps(res, indent=2, sort_keys=True))
+        else:
+            items = vault.list_merge_conflicts(status=None if args.all else "open", scope=args.scope)
+            print(json.dumps(items, indent=2, sort_keys=True))
+    except (ValueError, PermissionError) as exc:
+        print(f"refused: {cli_refusal_text(exc)}", file=sys.stderr)
+        return 2
+    finally:
+        vault.close()
+    return 0
+
+
+def _tui(args: argparse.Namespace) -> int:
+    """Launch the zero-dependency interactive curses TUI for human-only housekeeping."""
+    from .tui import run_tui
+
+    try:
+        require_terminal("tui")
+    except NotInteractive as exc:
+        print(f"refused: {exc} (tui is run by a person at a terminal)", file=sys.stderr)
+        return 3
+    try:
+        vault = open_vault(args.db)
+    except (ConfigError, EncryptionRequiredError, FipsRequiredError, ValueError, PermissionError) as exc:
+        print(f"refused: {cli_refusal_text(exc)}", file=sys.stderr)
+        return 2
+    try:
+        return run_tui(vault, scope=args.scope)
+    finally:
+        vault.close()
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m kibisis")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -638,6 +741,44 @@ def main(argv: list[str] | None = None) -> int:
         help="optional PEM private key (ECDSA P-384 or Ed25519) to co-sign legacy format 1-3 redaction records",
     )
     rj.set_defaults(func=_redact_journal)
+
+    mg = sub.add_parser(
+        "merge",
+        help="symmetric 3-way merge of two diverged vaults (a person runs it)",
+    )
+    mg.add_argument("--target", required=True, help="target vault SQLite path")
+    mg.add_argument("--source", required=True, help="source/peer vault SQLite path")
+    mg.add_argument("--bidirectional", action="store_true", help="merge symmetrically in both directions")
+    mg.add_argument("--scope", default=None, help="optional scope filter (default: all scopes)")
+    mg.add_argument("--dry-run", action="store_true", help="preview merge actions and conflicts without writing")
+    mg.add_argument(
+        "--redaction-key", default=None, metavar="PATH",
+        help="optional PEM private key for co-signing legacy format 1-3 redactions triggered by spill propagation",
+    )
+    mg.set_defaults(func=_merge)
+
+    cf = sub.add_parser("conflicts", help="list or resolve open R8 merge conflicts")
+    cf.add_argument("--db", default=None, help="vault file (default: the configured vault)")
+    cf.add_argument("--scope", default=None, help="optional scope filter")
+    cf.add_argument("--all", action="store_true", help="include resolved conflicts too")
+    cf.add_argument("--resolve", default=None, metavar="CONFLICT_ID", help="resolve the named conflict")
+    cf.add_argument(
+        "--decision",
+        choices=("keep_local", "take_peer", "edit_merged", "reject_both"),
+        default="keep_local",
+        help="resolution decision (with --resolve)",
+    )
+    cf.add_argument("--merged-content", default=None, help="replacement text when --decision edit_merged")
+    cf.add_argument("--note", default=None, help="optional human resolution note")
+    cf.set_defaults(func=_conflicts)
+
+    tu = sub.add_parser(
+        "tui",
+        help="interactive curses TUI for human-only review queue, merge conflicts, and N2 redaction",
+    )
+    tu.add_argument("--db", default=None, help="vault file (default: the configured vault)")
+    tu.add_argument("--scope", default=None, help="optional scope filter")
+    tu.set_defaults(func=_tui)
 
     args = parser.parse_args(argv)
     return int(args.func(args))

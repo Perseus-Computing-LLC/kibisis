@@ -65,6 +65,7 @@ from ._vault_crypto import (  # noqa: F401  (re-exported)
     value_digests,
 )
 from ._vault_spill import SpillPurgeMixin, WrappedKeyProvider
+from ._vault_merge import MergeMixin, merge_vaults  # noqa: F401
 from ._vault_review import (  # noqa: F401  (re-exported)
     ORIGIN_CLASSES,
     ORIGINS,
@@ -242,6 +243,7 @@ class SQLiteMemoryVault(
     TombstoneMixin,
     SpillPurgeMixin,
     SnapshotMixin,
+    MergeMixin,
     MemoryVault,
 ):
     """Local SQLite memory vault featuring FTS5 full-text search, WAL mode, entity versioning,
@@ -1523,6 +1525,41 @@ class SQLiteMemoryVault(
                     sequence INTEGER NOT NULL,
                     event_hash TEXT NOT NULL,
                     mac TEXT NOT NULL
+                )
+                """
+            )
+            # R8 symmetric 3-way merge peer baselines and open/resolved conflict queue.
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS merge_peers (
+                    peer_vault_id TEXT PRIMARY KEY,
+                    last_merged_at REAL NOT NULL,
+                    last_peer_head_seq INTEGER NOT NULL,
+                    last_peer_head_hash TEXT NOT NULL,
+                    baseline_id TEXT NOT NULL,
+                    baseline_envelope_json TEXT NOT NULL
+                )
+                """
+            )
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS merge_conflicts (
+                    conflict_id TEXT PRIMARY KEY,
+                    scope TEXT NOT NULL,
+                    category TEXT NOT NULL,
+                    key TEXT NOT NULL,
+                    conflict_kind TEXT NOT NULL,
+                    peer_vault_id TEXT NOT NULL,
+                    peer_head_seq INTEGER NOT NULL,
+                    peer_head_hash TEXT NOT NULL,
+                    local_envelope_json TEXT NOT NULL,
+                    peer_envelope_json TEXT NOT NULL,
+                    base_envelope_json TEXT DEFAULT NULL,
+                    status TEXT NOT NULL DEFAULT 'open',
+                    detected_at REAL NOT NULL,
+                    resolved_at REAL DEFAULT NULL,
+                    resolved_by TEXT DEFAULT NULL,
+                    resolution_note TEXT DEFAULT NULL
                 )
                 """
             )
