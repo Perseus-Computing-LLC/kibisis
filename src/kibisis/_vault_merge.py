@@ -123,6 +123,7 @@ class MergeMixin:
                 if cur_val:
                     return str(cur_val)
                 self._set_meta(cursor, "vault_id", new_id)
+                self._write_meta_mac(cursor)
         return new_id
 
     def rotate_vault_id(self: Any) -> str:
@@ -130,6 +131,7 @@ class MergeMixin:
         new_id = str(uuid.uuid4())
         with self._write_tx() as cursor:
             self._set_meta(cursor, "vault_id", new_id)
+            self._write_meta_mac(cursor)
         return new_id
 
     def _seal_merge_blob(self: Any, aad_tag: str, payload: Dict[str, Any]) -> str:
