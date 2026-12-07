@@ -150,3 +150,55 @@ def test_generator_reproduces_committed_vectors(tmp_path):
     subprocess.run([sys.executable, GENERATOR, str(out)], check=True, capture_output=True)
     with open(VECTORS, encoding="utf-8") as a, open(out, encoding="utf-8") as b:
         assert json.load(a) == json.load(b)
+
+
+def test_format4_vectors_verify_and_regenerate(tmp_path):
+    """Committed format 4 vectors verify under Python ChainVerifier and regenerate byte-for-byte."""
+    from kibisis._vault_audit import ChainVerifier, _redaction_mac_v1
+    from kibisis.models import AuditEvent
+
+    here = os.path.dirname(os.path.abspath(__file__))
+    v4_path = os.path.join(here, "fixtures", "journal_format4_vectors.json")
+    v4_gen = os.path.join(here, "fixtures", "make_journal_format4_vectors.py")
+    out = tmp_path / "regen_v4.json"
+    subprocess.run([sys.executable, v4_gen, str(out)], check=True, capture_output=True)
+    with open(v4_path, encoding="utf-8") as a, open(out, encoding="utf-8") as b:
+        data = json.load(a)
+        assert data == json.load(b)
+
+    key = bytes.fromhex(data["signing_key_hex"])
+    for chain_name in ("unredacted_chain", "redacted_chain"):
+        c = data[chain_name]
+        v = ChainVerifier(key, format_floor=4, head_required=True)
+        for row in c["events"]:
+            ev = AuditEvent(
+                sequence=row["sequence"],
+                timestamp=row["timestamp"],
+                action=row["action"],
+                category=row["category"],
+                key=row["key"],
+                scope=row["scope"],
+                value_sha256=row["value_sha256"],
+                prev_hash=row["prev_hash"],
+                event_hash=row["event_hash"],
+                author_id=row["author_id"],
+                metadata=row["metadata"],
+                format=row["format"],
+                commitment_salt=row["commitment_salt"],
+                locator_commitment=row["locator_commitment"],
+                value_commitment=row["value_commitment"],
+                meta_commitment=row["meta_commitment"],
+                redacted=row["redacted"],
+            )
+            assert v.feed(ev), f"{chain_name} seq {ev.sequence}: {v.error}"
+        assert v.finish(c["head"]), f"{chain_name} head: {v.error}"
+
+    lr = data["legacy_redaction"]
+    assert _redaction_mac_v1(
+        bytes.fromhex(lr["signing_key_hex"]),
+        lr["sequence"],
+        lr["original_format"],
+        lr["original_event_hash"],
+        lr["incident_id"],
+        lr["author_id"],
+    ) == lr["hmac_mac"]

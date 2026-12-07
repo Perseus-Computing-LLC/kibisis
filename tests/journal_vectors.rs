@@ -323,3 +323,72 @@ fn chain_vector_mid_chain_edit_fails() {
         })
     );
 }
+
+#[test]
+fn format4_vectors_verify_unredacted_redacted_and_legacy_mac() {
+    let text = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/journal_format4_vectors.json"),
+    )
+    .expect("read journal_format4_vectors.json");
+    let data: Value = serde_json::from_str(&text).expect("parse format4 vectors");
+    assert_eq!(data["journal_format"].as_u64(), Some(4));
+    let key = hex_to_bytes(s(&data, "signing_key_hex"));
+
+    let parse_events = |arr: &Value| -> Vec<AuditEvent> {
+        arr.as_array()
+            .unwrap()
+            .iter()
+            .map(|v| {
+                let ts = v["timestamp"].as_f64().unwrap();
+                AuditEvent {
+                    sequence: v["sequence"].as_u64().unwrap(),
+                    timestamp: ts as u64,
+                    action: s(v, "action").to_string(),
+                    category: s(v, "category").to_string(),
+                    key: s(v, "key").to_string(),
+                    scope: s(v, "scope").to_string(),
+                    value_sha256: s(v, "value_sha256").to_string(),
+                    prev_hash: s(v, "prev_hash").to_string(),
+                    event_hash: s(v, "event_hash").to_string(),
+                    author_id: opt_s(v, "author_id").map(str::to_string),
+                    metadata_json: Some(s(v, "metadata_canonical").to_string()),
+                    format: v["format"].as_u64().unwrap() as u8,
+                    commitment_salt: opt_s(v, "commitment_salt").map(str::to_string),
+                    locator_commitment: opt_s(v, "locator_commitment").map(str::to_string),
+                    value_commitment: opt_s(v, "value_commitment").map(str::to_string),
+                    meta_commitment: opt_s(v, "meta_commitment").map(str::to_string),
+                    redacted: v["redacted"].as_bool().unwrap_or(false),
+                }
+            })
+            .collect()
+    };
+
+    for chain_name in ["unredacted_chain", "redacted_chain"] {
+        let c = &data[chain_name];
+        let events = parse_events(&c["events"]);
+        let head = JournalHead {
+            sequence: c["head"]["sequence"].as_u64().unwrap(),
+            event_hash: s(&c["head"], "event_hash").to_string(),
+            mac: s(&c["head"], "mac").to_string(),
+        };
+        assert_eq!(
+            verify_chain(&events, Some(&head), &key),
+            Ok(()),
+            "format4 {chain_name}"
+        );
+    }
+
+    // Legacy redaction HMAC vector must match byte-for-byte with Python.
+    let lr = &data["legacy_redaction"];
+    let lr_key = hex_to_bytes(s(lr, "signing_key_hex"));
+    let got_mac = kibisis::journal::redaction_mac_v1(
+        &lr_key,
+        lr["sequence"].as_u64().unwrap(),
+        lr["original_format"].as_u64().unwrap() as u8,
+        s(lr, "original_event_hash"),
+        s(lr, "incident_id"),
+        opt_s(lr, "author_id"),
+    );
+    assert_eq!(got_mac, s(lr, "hmac_mac"));
+}
