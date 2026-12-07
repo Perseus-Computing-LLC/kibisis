@@ -15,6 +15,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   later open was refused because the meta MAC no longer matched. The MAC is now signed again in the same
   transaction, as the `term_index=False` path already did. A regression test creates a vault without
   SQLCipher, converts it, and opens it twice more.
+- **A file with no salt that carries a keyed record with a NULL value is refused, not opened as a new
+  vault (#56).** `_refuse_keyed_records_without_salt` (`src/kibisis/_vault_crypto.py`) asked for
+  `key_check`, `meta_mac` and `integrity_format` by value, so a row whose value is NULL (only a file
+  writer that recreated `vault_meta` without its NOT NULL constraint makes one) read as absent and an
+  empty file with such rows opened with a passphrase as a new vault. It now asks by row: those rows are
+  refused like rows with a value ("salt was removed"), read-only or writable, with or without
+  `adopt_keyless`, and the file is left unchanged. A `subkey_kdf` row with a NULL value keeps the
+  0.1.0-alpha.22 behaviour (refused without `adopt_keyless`, named in the `migrate` event with it).
 
 ## [0.1.0-alpha.22] - 2026-12-06
 

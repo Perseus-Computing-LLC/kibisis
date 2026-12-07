@@ -3,6 +3,11 @@
 #51: a keyed vault written as plain SQLite (no sqlcipher3) and converted to SQLCipher by a later open
 must keep opening after the conversion: the conversion drops the term index and its
 ``term_index_format`` record, a value the meta MAC covers, so the MAC has to be signed again.
+
+#56: a file with no ``kdf_salt`` that carries a ``key_check``, ``meta_mac`` or ``integrity_format``
+ROW is a keyed vault whose salt was removed, whatever the row's value: a row whose value is NULL
+(only a file writer that recreated ``vault_meta`` without its NOT NULL constraint makes one) is
+refused like one with a value, not opened as a new vault.
 """
 
 import sqlite3
@@ -11,8 +16,19 @@ import pytest
 
 import kibisis.vault as vault_module
 from kibisis import SQLiteMemoryVault
+from kibisis._vault_crypto import VaultIntegrityError
 
 PASS = "issues 51 56 57 passphrase (test only)"
+
+
+@pytest.fixture
+def plain_file(monkeypatch):
+    """A vault without SQLCipher (as in tests/test_fips_profile.py): a plain SQLite file."""
+    for name in ("KIBISIS_PASSPHRASE", "KIBISIS_PASSPHRASE_FILE", "KIBISIS_VERIFICATION_QUORUM"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(vault_module, "sqlcipher3", sqlite3)
+    monkeypatch.setattr(vault_module, "_sqlcipher_available", lambda: False)
+    monkeypatch.setenv("KIBISIS_ALLOW_PLAINTEXT", "1")
 
 
 def _meta_keys(path):
@@ -60,4 +76,70 @@ def test_issue51_converted_keyed_vault_opens_on_every_later_open(tmp_path, monke
         assert v.get("decision", "k1").content == "alpha fact about widgets"
         assert [r.entity.key for r in v.search("widgets")] == ["k1"]
         assert v.verify_audit_chain() is True
+        v.close()
+
+
+# --- #56 ---------------------------------------------------------------------------------------
+
+
+def _saltless_file_with_rows(path, rows):
+    """An empty keyless file (no salt, no entries, no journal) whose ``vault_meta`` was recreated
+    without its NOT NULL constraint and holds ``rows`` ((key, value) pairs; value may be None)."""
+    SQLiteMemoryVault(str(path), auto_gate=False, allow_plaintext=True).close()
+    conn = sqlite3.connect(str(path))
+    conn.execute("DELETE FROM audit_journal")
+    conn.execute("DROP TABLE vault_meta")
+    conn.execute("CREATE TABLE vault_meta (key TEXT PRIMARY KEY, value BLOB)")
+    conn.executemany("INSERT INTO vault_meta (key, value) VALUES (?, ?)", rows)
+    conn.commit()
+    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    conn.close()
+
+
+@pytest.mark.parametrize("keys", [
+    ("key_check",),
+    ("meta_mac",),
+    ("integrity_format",),
+    ("key_check", "meta_mac", "integrity_format"),
+], ids=lambda keys: "+".join(keys))
+def test_issue56_keyed_record_with_a_null_value_and_no_salt_is_refused(tmp_path, plain_file, keys):
+    p = tmp_path / "v.sqlite"
+    _saltless_file_with_rows(p, [(k, None) for k in keys])
+    before = p.read_bytes()
+    for read_only in (False, True):
+        for adopt in (False, True):
+            with pytest.raises(VaultIntegrityError, match="salt was removed") as info:
+                SQLiteMemoryVault(
+                    str(p), passphrase=PASS, auto_gate=False, read_only=read_only, adopt_keyless=adopt
+                )
+            assert "but vault_meta holds no kdf_salt" in str(info.value)
+            for k in keys:
+                assert k in str(info.value), (k, str(info.value))
+            assert p.read_bytes() == before, (keys, read_only, adopt)
+
+
+@pytest.mark.parametrize("key,value", [
+    ("key_check", b"\x01" * 32),
+    ("meta_mac", "0" * 64),
+    ("integrity_format", b"3"),
+])
+def test_issue56_control_keyed_record_with_a_value_and_no_salt_is_refused(tmp_path, plain_file, key, value):
+    p = tmp_path / "v.sqlite"
+    _saltless_file_with_rows(p, [(key, value)])
+    before = p.read_bytes()
+    with pytest.raises(VaultIntegrityError, match="but vault_meta holds no kdf_salt"):
+        SQLiteMemoryVault(str(p), passphrase=PASS, auto_gate=False)
+    assert p.read_bytes() == before
+
+
+def test_issue56_control_empty_saltless_file_still_opens_as_a_new_vault(tmp_path, plain_file):
+    """The row-based check must not refuse a genuinely fresh file: no keyed row, no salt."""
+    p = tmp_path / "v.sqlite"
+    _saltless_file_with_rows(p, [])
+    v = SQLiteMemoryVault(str(p), passphrase=PASS, auto_gate=False)
+    try:
+        assert v.integrity_upgrade is None
+        v.remember("decision", "a", "value of A", origin="user")
+        assert v.verify_audit_chain() is True
+    finally:
         v.close()
