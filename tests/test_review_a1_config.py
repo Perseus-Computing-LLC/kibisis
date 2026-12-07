@@ -6,6 +6,7 @@ Tests marked "documents" pass and record what the code does.
 """
 
 import os
+import shutil
 import subprocess
 import sys
 
@@ -31,6 +32,8 @@ def _env(monkeypatch):
 
 
 def _git_repo(path):
+    if shutil.which("git") is None:
+        pytest.skip("git not installed")
     path.mkdir()
     subprocess.run(["git", "init", "-q", str(path)], check=True, capture_output=True)
     return path
