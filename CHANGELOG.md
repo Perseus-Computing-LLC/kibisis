@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **A keyed vault converted from plain SQLite to SQLCipher keeps opening after the conversion (#51).**
+  The open that converts the file replaces its keyed term index with the FTS5 index and deletes
+  `term_index_format`, one of the values the meta MAC covers, without signing the MAC again
+  (`_ensure_search_index` in `src/kibisis/_vault_search.py`). The converting open read normally, and every
+  later open was refused because the meta MAC no longer matched. The MAC is now signed again in the same
+  transaction, as the `term_index=False` path already did. A regression test creates a vault without
+  SQLCipher, converts it, and opens it twice more.
+
 ## [0.1.0-alpha.22] - 2026-12-06
 
 ### Fixed
