@@ -778,12 +778,20 @@ class KibisisMCPServer:
             }
         else:
             adoption = None
+        open_conflicts = 0
+        list_conflicts = getattr(self.vault, "list_merge_conflicts", None)
+        if callable(list_conflicts):
+            try:
+                open_conflicts = len(list_conflicts(status="open", scope=self.scope))
+            except Exception:
+                open_conflicts = 0
         payload: Dict[str, Any] = {
             "status": "healthy",
             "keyless_adoption": adoption,
             "scope": self.scope,
             "active_entities": sum(by_state.values()),
             "by_state": by_state,
+            "open_merge_conflicts": open_conflicts,
             "encryption": {
                 "whole_file": bool(getattr(self.vault, "_sqlcipher_active", False)),
                 "entry_key": bool(self.vault.passphrase),

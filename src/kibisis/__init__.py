@@ -22,6 +22,7 @@ from .vault import (
     ReviewedEntryError,
     SQLiteMemoryVault,
     TombstonedValueError,
+    merge_vaults,
 )
 from .mcp_server import KibisisMCPServer
 
