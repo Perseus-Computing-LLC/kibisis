@@ -181,12 +181,33 @@ class AuditEvent(BaseModel):
     author_id: Optional[str] = Field(default=None, description="Identifier of author or agent.")
     metadata: Dict[str, Any] = Field(default_factory=dict, description="Additional context metadata.")
     format: int = Field(
-        default=2,
+        default=4,
         ge=1,
         description=(
             "Hash layout the row was written under. 1 and 2: ':'-joined fields, metadata not covered. "
-            "3: canonical JSON array including a digest of the metadata."
+            "3: canonical JSON array including a digest of the metadata. "
+            "4: canonical JSON array with per-row salted SHA-256 commitments (redactable)."
         ),
+    )
+    commitment_salt: Optional[str] = Field(
+        default=None,
+        description="Per-row 32-byte lowercase hex salt for format 4 commitments (None when redacted or format < 4).",
+    )
+    locator_commitment: Optional[str] = Field(
+        default=None,
+        description="Format 4 salted SHA-256 commitment to (scope, category, key).",
+    )
+    value_commitment: Optional[str] = Field(
+        default=None,
+        description="Format 4 salted SHA-256 commitment to value_sha256.",
+    )
+    meta_commitment: Optional[str] = Field(
+        default=None,
+        description="Format 4 salted SHA-256 commitment to canonical metadata_json.",
+    )
+    redacted: bool = Field(
+        default=False,
+        description="True once a principal redaction cleared this row's clear-text fields.",
     )
 
 

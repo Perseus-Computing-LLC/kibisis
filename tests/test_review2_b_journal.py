@@ -142,12 +142,12 @@ def test_attack_row_relabelled_format_4_is_refused_by_python_and_rust(tmp_path, 
     monkeypatch.setattr(time_module, "time", lambda: float(int(real_time())))
     p = _seeded(tmp_path / "v.sqlite")
     c = _conn(p)
-    c.execute("UPDATE audit_journal SET format = 4 WHERE sequence = 2")
+    c.execute("UPDATE audit_journal SET format = 5 WHERE sequence = 2")
     c.commit(); c.close()
     v = SQLiteMemoryVault(str(p), passphrase=PASS, auto_gate=False)
     try:
         assert v.verify_audit_chain() is False
-        assert "format 4" in (v.last_chain_error or "")
+        assert "format 5" in (v.last_chain_error or "")
     finally:
         v.close()
     native = pytest.importorskip("kibisis_native")

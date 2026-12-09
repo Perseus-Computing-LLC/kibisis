@@ -126,7 +126,7 @@ def test_control_format_2_vault_upgrades_to_3_and_keeps_tombstones(tmp_path, mon
         SQLiteMemoryVault(str(p), passphrase=FIXTURE_PASS, auto_gate=False)  # wrong passphrase: no upgrade
     v = SQLiteMemoryVault(str(p), passphrase=WRONG, auto_gate=False)
     try:
-        assert v.integrity_upgrade == {"tombstones_signed": 1, "journal_format_floor": 2 if headless else 3}
+        assert v.integrity_upgrade == {"tombstones_signed": 1, "journal_format_floor": 2 if headless else 4}
         assert v.verify_audit_chain() is True, v.last_chain_error
         assert v.get("decision", "k").content == "kept"
         from kibisis import TombstonedValueError

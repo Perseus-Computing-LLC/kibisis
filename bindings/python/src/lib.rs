@@ -15,7 +15,6 @@ use std::time::Duration;
 use pyo3::create_exception;
 use pyo3::exceptions::{PyException, PyOSError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
-#[cfg(feature = "fips")]
 use pyo3::types::PyBytes;
 use pyo3::types::PyDict;
 
@@ -253,6 +252,22 @@ fn audit_event_from_py(row: &Bound<'_, PyAny>) -> PyResult<AuditEvent> {
             v.extract::<String>().map(Some)
         }
     };
+    let opt_str_maybe = |name: &str| -> PyResult<Option<String>> {
+        match row.get_item(name) {
+            Ok(v) if !v.is_none() => v.extract::<String>().map(Some),
+            _ => Ok(None),
+        }
+    };
+    let redacted = match row.get_item("redacted") {
+        Ok(v) if !v.is_none() => {
+            if let Ok(b) = v.extract::<bool>() {
+                b
+            } else {
+                v.extract::<i64>()? != 0
+            }
+        }
+        _ => false,
+    };
     Ok(AuditEvent {
         sequence: get("sequence")?.extract()?,
         timestamp,
@@ -266,6 +281,11 @@ fn audit_event_from_py(row: &Bound<'_, PyAny>) -> PyResult<AuditEvent> {
         author_id: opt_str("author_id")?,
         metadata_json: opt_str("metadata_json")?,
         format: get("format")?.extract()?,
+        commitment_salt: opt_str_maybe("commitment_salt")?,
+        locator_commitment: opt_str_maybe("locator_commitment")?,
+        value_commitment: opt_str_maybe("value_commitment")?,
+        meta_commitment: opt_str_maybe("meta_commitment")?,
+        redacted,
     })
 }
 
@@ -397,6 +417,107 @@ fn crypto_backend(py: Python<'_>) -> PyResult<Bound<'_, PyDict>> {
     Ok(out)
 }
 
+/// Format-4 salted commitment to `(scope, category, key)`.
+#[pyfunction]
+fn locator_commitment_v4(
+    salt_hex: &str,
+    scope: &str,
+    category: &str,
+    key: &str,
+) -> PyResult<String> {
+    backend_ready()?;
+    journal::locator_commitment_v4(salt_hex, scope, category, key).map_err(PyValueError::new_err)
+}
+
+/// Format-4 salted commitment to `value_sha256`.
+#[pyfunction]
+fn value_commitment_v4(salt_hex: &str, value_sha256: &str) -> PyResult<String> {
+    backend_ready()?;
+    journal::value_commitment_v4(salt_hex, value_sha256).map_err(PyValueError::new_err)
+}
+
+/// Format-4 salted commitment to canonical `metadata_json` (`{}` when None).
+#[pyfunction]
+#[pyo3(signature = (salt_hex, metadata_json=None))]
+fn meta_commitment_v4(salt_hex: &str, metadata_json: Option<&str>) -> PyResult<String> {
+    backend_ready()?;
+    journal::meta_commitment_v4(salt_hex, metadata_json).map_err(PyValueError::new_err)
+}
+
+/// Format-4 event hash over committed fields (see `kibisis::journal::event_hash_v4`).
+#[pyfunction]
+#[pyo3(signature = (sequence, timestamp, action, scope, locator_commitment, value_commitment, prev_hash, author_id=None, meta_commitment=""))]
+#[allow(clippy::too_many_arguments)]
+fn event_hash_v4(
+    sequence: u64,
+    timestamp: f64,
+    action: &str,
+    scope: &str,
+    locator_commitment: &str,
+    value_commitment: &str,
+    prev_hash: &str,
+    author_id: Option<&str>,
+    meta_commitment: &str,
+) -> PyResult<String> {
+    backend_ready()?;
+    Ok(journal::event_hash_v4(&journal::EventFieldsV4 {
+        sequence,
+        timestamp,
+        action,
+        scope,
+        locator_commitment,
+        value_commitment,
+        prev_hash,
+        author_id,
+        meta_commitment,
+    }))
+}
+
+/// Canonical domain-separated bytes signed for a legacy-row redaction record.
+#[pyfunction]
+#[pyo3(signature = (sequence, original_format, original_event_hash, incident_id, author_id=None))]
+fn redaction_payload_v1<'py>(
+    py: Python<'py>,
+    sequence: u64,
+    original_format: u8,
+    original_event_hash: &str,
+    incident_id: &str,
+    author_id: Option<&str>,
+) -> PyResult<Bound<'py, PyBytes>> {
+    backend_ready()?;
+    let bytes = journal::redaction_payload_v1(
+        sequence,
+        original_format,
+        original_event_hash,
+        incident_id,
+        author_id,
+    );
+    Ok(PyBytes::new(py, &bytes))
+}
+
+/// Version-1 legacy-row redaction HMAC-SHA256 hex under `signing_key`.
+#[pyfunction]
+#[pyo3(signature = (signing_key, sequence, original_format, original_event_hash, incident_id, author_id=None))]
+fn redaction_mac_v1(
+    signing_key: &[u8],
+    sequence: u64,
+    original_format: u8,
+    original_event_hash: &str,
+    incident_id: &str,
+    author_id: Option<&str>,
+) -> PyResult<String> {
+    backend_ready()?;
+    journal::try_redaction_mac_v1(
+        signing_key,
+        sequence,
+        original_format,
+        original_event_hash,
+        incident_id,
+        author_id,
+    )
+    .map_err(|e| PyRuntimeError::new_err(e.to_string()))
+}
+
 /// SHA-256 hex of the canonical metadata JSON (`{}` for none).
 #[pyfunction]
 #[pyo3(signature = (metadata_json=None))]
@@ -417,6 +538,12 @@ fn kibisis_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyFileLeaseCoordinator>()?;
     m.add("LeaseConflict", m.py().get_type::<LeaseConflict>())?;
     m.add_function(wrap_pyfunction!(event_hash_v3, m)?)?;
+    m.add_function(wrap_pyfunction!(event_hash_v4, m)?)?;
+    m.add_function(wrap_pyfunction!(locator_commitment_v4, m)?)?;
+    m.add_function(wrap_pyfunction!(value_commitment_v4, m)?)?;
+    m.add_function(wrap_pyfunction!(meta_commitment_v4, m)?)?;
+    m.add_function(wrap_pyfunction!(redaction_payload_v1, m)?)?;
+    m.add_function(wrap_pyfunction!(redaction_mac_v1, m)?)?;
     m.add_function(wrap_pyfunction!(head_mac_v1, m)?)?;
     m.add_function(wrap_pyfunction!(metadata_digest, m)?)?;
     m.add_function(wrap_pyfunction!(verify_chain, m)?)?;

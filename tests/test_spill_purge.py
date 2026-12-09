@@ -277,8 +277,8 @@ def test_a_pattern_found_in_an_entry_key_stays_in_the_journal_and_the_check_does
     finally:
         v.close()
     check = record["after_check"]
-    assert (check["entries"], check["index"]) == (0, 0)
-    assert check["journal"] > 0 and check["passed"] is False
+    assert (check["entries"], check["index"], check["journal"]) == (0, 0, 0)
+    assert check["passed"] is True
     assert PATTERN not in _record_strings(record)
 
 
@@ -490,7 +490,7 @@ def test_the_evidence_record_validates_and_holds_none_of_the_planted_strings(tmp
     assert record["after_check"]["passed"] is True
     assert record["after_check"]["journal"] == 0
     codes = {item["code"]: item["count"] for item in record["outstanding"]}
-    assert codes["journal_names_retained"] > 0
+    assert codes["journal_names_retained"] == 0
     assert "copies_not_tracked" in codes
     v = _vault(path, passphrase=NEW)
     try:

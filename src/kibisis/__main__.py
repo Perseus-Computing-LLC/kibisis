@@ -373,12 +373,17 @@ def _spill_purge(args: argparse.Namespace) -> int:
                 source = "keyfile"
                 commit = lambda: keys.commit_keyfile_rotation(keyfile)  # noqa: E731
         author = re.sub(r"[^A-Za-z0-9._:@-]", "_", account_identity())[:128] or "operator"
+        redaction_key_bytes = (
+            Path(args.redaction_key).read_bytes() if getattr(args, "redaction_key", None) else None
+        )
         record = vault.spill_purge(
             incident_id=args.incident, author_id=author,
             entries=[(category, key, scope) for category, key in (args.entry or [])],
             values=values, pattern=pattern, new_passphrase=new_passphrase, passphrase_source=source,
             commit_passphrase_source=commit, dense_caches=args.dense_cache or [],
             evidence_path=args.evidence, origin="user",
+            redact_journal=not getattr(args, "no_redact_journal", False),
+            redaction_signing_key=redaction_key_bytes,
         )
         pending = None
     except (ValueError, PermissionError, OSError, KeyError) as exc:
@@ -408,6 +413,54 @@ def _spill_purge(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
     return 0 if check["passed"] else 1
+
+
+def _redact_journal(args: argparse.Namespace) -> int:
+    """Principal-only command to redact specific audit_journal rows without breaking the hash chain."""
+    import re
+
+    try:
+        require_terminal("redact-journal")
+    except NotInteractive as exc:
+        print(f"refused: {exc} (redact-journal is run by a person at a terminal)", file=sys.stderr)
+        return 3
+    if not args.sequence:
+        print("refused: pass at least one --sequence N to redact", file=sys.stderr)
+        return 2
+    try:
+        vault = open_vault(args.db)
+    except (ConfigError, EncryptionRequiredError, FipsRequiredError, ValueError, PermissionError) as exc:
+        print(f"refused: {cli_refusal_text(exc)}", file=sys.stderr)
+        return 2
+    try:
+        print(
+            f"vault {vault.db_path}  incident {args.incident}  sequences {sorted(set(args.sequence))}",
+            file=sys.stderr,
+        )
+        if input("Type the incident id to redact these journal rows: ").strip() != args.incident:
+            print("refused: incident id did not match; nothing was changed", file=sys.stderr)
+            return 2
+        author = re.sub(r"[^A-Za-z0-9._:@-]", "_", account_identity())[:128] or "operator"
+        key_bytes = Path(args.redaction_key).read_bytes() if args.redaction_key else None
+        result = vault.redact_journal_rows(
+            incident_id=args.incident,
+            author_id=author,
+            sequences=args.sequence,
+            origin="user",
+            cause=args.cause,
+            redaction_signing_key=key_bytes,
+        )
+    except (ValueError, PermissionError, OSError) as exc:
+        print(f"refused: {cli_refusal_text(exc)}", file=sys.stderr)
+        return 2
+    finally:
+        vault.close()
+    print(
+        f"redacted {len(result['redacted_sequences'])} row(s) "
+        f"(legacy={len(result['legacy_sequences'])}, event_sequence={result['event_sequence']})",
+        file=sys.stderr,
+    )
+    return 0
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -561,8 +614,30 @@ def main(argv: list[str] | None = None) -> int:
         "--dense-cache", action="append", metavar="PATH",
         help="a dense vector cache file to remove the values' vectors from; repeatable",
     )
+    sp.add_argument(
+        "--no-redact-journal", action="store_true",
+        help="retain matching clear-text journal fields instead of redacting them under format 4 / audit_redactions",
+    )
+    sp.add_argument(
+        "--redaction-key", default=None, metavar="PATH",
+        help="optional PEM private key (ECDSA P-384 or Ed25519) to co-sign legacy format 1-3 redaction records",
+    )
     sp.add_argument("--evidence", required=True, metavar="PATH", help="where to write the evidence record (JSON)")
     sp.set_defaults(func=_spill_purge)
+
+    rj = sub.add_parser(
+        "redact-journal",
+        help="redact sensitive audit_journal rows while preserving hash-chain verification (a person runs it)",
+    )
+    rj.add_argument("--db", default=None, help="vault file (default: the configured vault)")
+    rj.add_argument("--incident", required=True, help="incident id: letters, digits, '.', '_' or '-'")
+    rj.add_argument("--sequence", type=int, action="append", required=True, help="journal sequence number (repeatable)")
+    rj.add_argument("--cause", default="manual_redaction", help="short cause string stored in journal_redaction metadata")
+    rj.add_argument(
+        "--redaction-key", default=None, metavar="PATH",
+        help="optional PEM private key (ECDSA P-384 or Ed25519) to co-sign legacy format 1-3 redaction records",
+    )
+    rj.set_defaults(func=_redact_journal)
 
     args = parser.parse_args(argv)
     return int(args.func(args))

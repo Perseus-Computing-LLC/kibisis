@@ -222,7 +222,7 @@ def test_control_a_genuine_never_keyed_vault_and_the_laundered_file_differ_only_
     c = M._conn(p)
     assert c.execute("SELECT count(*) FROM vault_meta").fetchone()[0] == 0
     assert c.execute("SELECT count(*) FROM audit_head").fetchone()[0] == 1
-    assert {r[0] for r in c.execute("SELECT format FROM audit_journal")} == {3}
+    assert {r[0] for r in c.execute("SELECT format FROM audit_journal")} == {4}
     assert c.execute("SELECT is_encrypted FROM entities").fetchone()[0] == 0
     c.close()
     with pytest.raises(VaultIntegrityError, match=ADOPT_REFUSAL):

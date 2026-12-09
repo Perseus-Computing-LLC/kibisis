@@ -1,0 +1,214 @@
+{
+  "description": "kibisis audit journal format 4 test vectors shared by Rust and Python suites.",
+  "journal_format": 4,
+  "signing_key_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+  "unredacted_chain": {
+    "events": [
+      {
+        "sequence": 1,
+        "timestamp": 1765000001.0,
+        "action": "put",
+        "category": "decision",
+        "key": "k:1",
+        "scope": "default",
+        "value_sha256": "8ed3f6ad685b959ead7022518e1af76cd816f8e8ec7ccdda1ed4018e8f2223f8",
+        "prev_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+        "event_hash": "1e10d2c8bebbedc1df6320f1ac4a5dc3bfe759000f31820438fca17251b3c6d0",
+        "author_id": "operator-1",
+        "metadata": {
+          "origin": "user",
+          "note": "café"
+        },
+        "metadata_canonical": "{\"note\":\"café\",\"origin\":\"user\"}",
+        "format": 4,
+        "commitment_salt": "7cbdd6d3d141fc85d3554e429da31f991175d37146e77cd5187c0b46f10092ce",
+        "locator_commitment": "c305e5581b65b56c3957f2ce98c9ac6e6cecd5ea176256a2d50cbe6d14d9f9e2",
+        "value_commitment": "2514b7cf1bdfec9f2fce0f2462d7155266347ad4ef6902c765b98b2e6f4eccd3",
+        "meta_commitment": "f31d9e2e6ea08af1df0028968a6a5c74705e90f170928c2d2f4ab26bf41f3d4e",
+        "redacted": false
+      },
+      {
+        "sequence": 2,
+        "timestamp": 1765000002.0,
+        "action": "put",
+        "category": "secret",
+        "key": "api-token",
+        "scope": "default",
+        "value_sha256": "52a1d739f6502f74a88bf572ae16adc166cf0a3ba2eb7be92c72fd9f83b3237d",
+        "prev_hash": "1e10d2c8bebbedc1df6320f1ac4a5dc3bfe759000f31820438fca17251b3c6d0",
+        "event_hash": "d97e07d749f5901c807aa4c6dc36456c1915692a6febf9dd96329edfbc0bbea4",
+        "author_id": "agent-1",
+        "metadata": {
+          "origin": "model"
+        },
+        "metadata_canonical": "{\"origin\":\"model\"}",
+        "format": 4,
+        "commitment_salt": "2c1aea103ce59ac865351cb9bcb85f09ca3017baf9d953407a0a2a369c76933f",
+        "locator_commitment": "46b2ff11ef2db83e28cf9b54aac0e76ad3f75cbcd7b890b3c5398faf7d605168",
+        "value_commitment": "fca9918b5561e93a0ddb090c303986d3defb88de5cc2dd1a2eb96cd370ceeef0",
+        "meta_commitment": "871f28155d128a45cf7293b966f442d8d02b55669ba0e2b00b21436498f2c9c6",
+        "redacted": false
+      },
+      {
+        "sequence": 3,
+        "timestamp": 1765000003.0,
+        "action": "journal_redaction",
+        "category": "_redaction",
+        "key": "INC-VEC-1",
+        "scope": "_audit",
+        "value_sha256": "",
+        "prev_hash": "d97e07d749f5901c807aa4c6dc36456c1915692a6febf9dd96329edfbc0bbea4",
+        "event_hash": "4b3ad2dd999aed08ed3a84b8c8cb3c0fe319ab0ec771bd07dc27189488284d05",
+        "author_id": "operator-1",
+        "metadata": {
+          "cause": "spill_purge",
+          "incident_id": "INC-VEC-1",
+          "legacy_sequences": [],
+          "redacted_sequences": [
+            2
+          ]
+        },
+        "metadata_canonical": "{\"cause\":\"spill_purge\",\"incident_id\":\"INC-VEC-1\",\"legacy_sequences\":[],\"redacted_sequences\":[2]}",
+        "format": 4,
+        "commitment_salt": "ed3ffcd221b64082927044f32158883f90e5faf2e9afafac8fe2b63e8e537dc5",
+        "locator_commitment": "fcdbba1ef352e6740b5cdf86990776fd1ecfb1ee95910c7db2674e3de32398e7",
+        "value_commitment": "999d762eb325213107d050ca7d99ecb6dc11577a6a114fcba83d601f2da534a1",
+        "meta_commitment": "b251e574ad367aa015776e78f4ce9055feb6541e6643ba7c9e58507b3a470524",
+        "redacted": false
+      },
+      {
+        "sequence": 4,
+        "timestamp": 1765000004.0,
+        "action": "put",
+        "category": "note",
+        "key": "after-redaction",
+        "scope": "default",
+        "value_sha256": "304b4a90a76a1cbe4c112e074b30e75181f54df43d60f883597457844293b341",
+        "prev_hash": "4b3ad2dd999aed08ed3a84b8c8cb3c0fe319ab0ec771bd07dc27189488284d05",
+        "event_hash": "325e2bc8a8f71fbeaafac21d4135651bbf924f7dc39887eaa7594f776149d644",
+        "author_id": "operator-1",
+        "metadata": {},
+        "metadata_canonical": "{}",
+        "format": 4,
+        "commitment_salt": "791b687d7901b565cf73327713bcee0d65697963c2da3e913a7fcae3217f5e0e",
+        "locator_commitment": "08777ebabe4dc882200532f78300db7f12ff6a121f5c957d9d7c7293c9eee36e",
+        "value_commitment": "2a0a8620f71efccaef74dbe1833e57a868953fc367927b72778fdbcb449ba988",
+        "meta_commitment": "784bbe0000c69e8665918fc2c1dc86ee1d8ef18073d802e2ea6fcf47a8815012",
+        "redacted": false
+      }
+    ],
+    "head": {
+      "sequence": 4,
+      "event_hash": "325e2bc8a8f71fbeaafac21d4135651bbf924f7dc39887eaa7594f776149d644",
+      "mac": "85c759261fc3b3ff9a863788b3522d5e18d2179d9d92e593a7be0761c23f873f"
+    }
+  },
+  "redacted_chain": {
+    "events": [
+      {
+        "sequence": 1,
+        "timestamp": 1765000001.0,
+        "action": "put",
+        "category": "decision",
+        "key": "k:1",
+        "scope": "default",
+        "value_sha256": "8ed3f6ad685b959ead7022518e1af76cd816f8e8ec7ccdda1ed4018e8f2223f8",
+        "prev_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+        "event_hash": "1e10d2c8bebbedc1df6320f1ac4a5dc3bfe759000f31820438fca17251b3c6d0",
+        "author_id": "operator-1",
+        "metadata": {
+          "origin": "user",
+          "note": "café"
+        },
+        "metadata_canonical": "{\"note\":\"café\",\"origin\":\"user\"}",
+        "format": 4,
+        "commitment_salt": "7cbdd6d3d141fc85d3554e429da31f991175d37146e77cd5187c0b46f10092ce",
+        "locator_commitment": "c305e5581b65b56c3957f2ce98c9ac6e6cecd5ea176256a2d50cbe6d14d9f9e2",
+        "value_commitment": "2514b7cf1bdfec9f2fce0f2462d7155266347ad4ef6902c765b98b2e6f4eccd3",
+        "meta_commitment": "f31d9e2e6ea08af1df0028968a6a5c74705e90f170928c2d2f4ab26bf41f3d4e",
+        "redacted": false
+      },
+      {
+        "sequence": 2,
+        "timestamp": 1765000002.0,
+        "action": "put",
+        "category": "",
+        "key": "",
+        "scope": "default",
+        "value_sha256": "",
+        "prev_hash": "1e10d2c8bebbedc1df6320f1ac4a5dc3bfe759000f31820438fca17251b3c6d0",
+        "event_hash": "d97e07d749f5901c807aa4c6dc36456c1915692a6febf9dd96329edfbc0bbea4",
+        "author_id": "agent-1",
+        "metadata": {},
+        "metadata_canonical": "{}",
+        "format": 4,
+        "commitment_salt": null,
+        "locator_commitment": "46b2ff11ef2db83e28cf9b54aac0e76ad3f75cbcd7b890b3c5398faf7d605168",
+        "value_commitment": "fca9918b5561e93a0ddb090c303986d3defb88de5cc2dd1a2eb96cd370ceeef0",
+        "meta_commitment": "871f28155d128a45cf7293b966f442d8d02b55669ba0e2b00b21436498f2c9c6",
+        "redacted": true
+      },
+      {
+        "sequence": 3,
+        "timestamp": 1765000003.0,
+        "action": "journal_redaction",
+        "category": "_redaction",
+        "key": "INC-VEC-1",
+        "scope": "_audit",
+        "value_sha256": "",
+        "prev_hash": "d97e07d749f5901c807aa4c6dc36456c1915692a6febf9dd96329edfbc0bbea4",
+        "event_hash": "4b3ad2dd999aed08ed3a84b8c8cb3c0fe319ab0ec771bd07dc27189488284d05",
+        "author_id": "operator-1",
+        "metadata": {
+          "cause": "spill_purge",
+          "incident_id": "INC-VEC-1",
+          "legacy_sequences": [],
+          "redacted_sequences": [
+            2
+          ]
+        },
+        "metadata_canonical": "{\"cause\":\"spill_purge\",\"incident_id\":\"INC-VEC-1\",\"legacy_sequences\":[],\"redacted_sequences\":[2]}",
+        "format": 4,
+        "commitment_salt": "ed3ffcd221b64082927044f32158883f90e5faf2e9afafac8fe2b63e8e537dc5",
+        "locator_commitment": "fcdbba1ef352e6740b5cdf86990776fd1ecfb1ee95910c7db2674e3de32398e7",
+        "value_commitment": "999d762eb325213107d050ca7d99ecb6dc11577a6a114fcba83d601f2da534a1",
+        "meta_commitment": "b251e574ad367aa015776e78f4ce9055feb6541e6643ba7c9e58507b3a470524",
+        "redacted": false
+      },
+      {
+        "sequence": 4,
+        "timestamp": 1765000004.0,
+        "action": "put",
+        "category": "note",
+        "key": "after-redaction",
+        "scope": "default",
+        "value_sha256": "304b4a90a76a1cbe4c112e074b30e75181f54df43d60f883597457844293b341",
+        "prev_hash": "4b3ad2dd999aed08ed3a84b8c8cb3c0fe319ab0ec771bd07dc27189488284d05",
+        "event_hash": "325e2bc8a8f71fbeaafac21d4135651bbf924f7dc39887eaa7594f776149d644",
+        "author_id": "operator-1",
+        "metadata": {},
+        "metadata_canonical": "{}",
+        "format": 4,
+        "commitment_salt": "791b687d7901b565cf73327713bcee0d65697963c2da3e913a7fcae3217f5e0e",
+        "locator_commitment": "08777ebabe4dc882200532f78300db7f12ff6a121f5c957d9d7c7293c9eee36e",
+        "value_commitment": "2a0a8620f71efccaef74dbe1833e57a868953fc367927b72778fdbcb449ba988",
+        "meta_commitment": "784bbe0000c69e8665918fc2c1dc86ee1d8ef18073d802e2ea6fcf47a8815012",
+        "redacted": false
+      }
+    ],
+    "head": {
+      "sequence": 4,
+      "event_hash": "325e2bc8a8f71fbeaafac21d4135651bbf924f7dc39887eaa7594f776149d644",
+      "mac": "85c759261fc3b3ff9a863788b3522d5e18d2179d9d92e593a7be0761c23f873f"
+    }
+  },
+  "legacy_redaction": {
+    "signing_key_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+    "sequence": 7,
+    "original_format": 3,
+    "original_event_hash": "abababababababababababababababababababababababababababababababab",
+    "incident_id": "INC-LEGACY-VEC",
+    "author_id": "operator-1",
+    "hmac_mac": "7f8a98ed4d718bc50c91ec75d40e845c909fc18bcfc1b7ae6f215010946f60ea"
+  }
+}

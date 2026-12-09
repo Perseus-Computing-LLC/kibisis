@@ -98,9 +98,9 @@ def test_control_delete_head_only_is_caught(tmp_path):
 
 def test_control_rust_verifier_rejects_non_format3_rows():
     """Asserts (via the crate's documented ChainError::UnsupportedFormat) that the Rust verifier refuses
-    legacy-format rows; this test only pins that JOURNAL_FORMAT exported by the extension is 3."""
+    legacy-format rows; this test pins that JOURNAL_FORMAT exported by the extension is 4."""
     import kibisis_native
-    assert kibisis_native.JOURNAL_FORMAT == 3
+    assert kibisis_native.JOURNAL_FORMAT == 4
 
 
 # ---------------------------------------------------------------- the review's attacks, now caught
@@ -131,7 +131,7 @@ def test_attack_format_downgrade_of_middle_deletion_is_caught(tmp_path):
     c.close()
     ok, events, error = _verify(p)
     assert ok is False
-    assert "below this vault's floor 3" in error
+    assert "below this vault's floor 4" in error
     assert all(fmt == 1 for *_, fmt in events)
     assert not any(a == "tombstone" for _, a, _, _ in events)
     # The tombstone row itself still stands (and verifies under its own MAC), and since R7-4 no append
@@ -160,14 +160,14 @@ def test_attack_format_downgrade_of_payload_edit_and_reorder_is_caught(tmp_path)
     _legacy_rechain(c)
     c.close()
     ok, events, error = _verify(p)
-    assert ok is False and "floor 3" in error
+    assert ok is False and "floor 4" in error
 
     v = SQLiteMemoryVault(str(p), passphrase=PASS, auto_gate=False)
     with pytest.raises(vault_module.VaultIntegrityError, match="no signed head"):
         v.remember("decision", "k9", "a later fact", origin="user")
     assert v.get("decision", "k9") is None  # nothing was written
     assert v.verify_audit_chain() is False
-    assert "floor 3" in v.last_chain_error
+    assert "floor 4" in v.last_chain_error
     v.close()
 
 
@@ -302,6 +302,11 @@ def _native_rows(v):
             "metadata_json": None if not r["metadata_json"] else json.dumps(
                 json.loads(r["metadata_json"]), sort_keys=True, separators=(",", ":"), ensure_ascii=False),
             "format": r["format"],
+            "commitment_salt": r["commitment_salt"],
+            "locator_commitment": r["locator_commitment"],
+            "value_commitment": r["value_commitment"],
+            "meta_commitment": r["meta_commitment"],
+            "redacted": bool(r["redacted"]),
         }
         for r in v._conn.execute("SELECT * FROM audit_journal ORDER BY sequence").fetchall()
     ]
@@ -336,7 +341,10 @@ def test_python_and_rust_verifiers_agree_on_the_same_rows(tmp_path, monkeypatch)
             AuditEvent(sequence=r["sequence"], timestamp=r["timestamp"], action=r["action"],
                        category=r["category"], key=r["key"], scope=r["scope"], value_sha256=r["value_sha256"],
                        prev_hash=r["prev_hash"], event_hash=r["event_hash"], author_id=r["author_id"],
-                       metadata=json.loads(r["metadata_json"] or "{}"), format=r["format"])
+                       metadata=json.loads(r["metadata_json"] or "{}"), format=r["format"],
+                       commitment_salt=r["commitment_salt"], locator_commitment=r["locator_commitment"],
+                       value_commitment=r["value_commitment"], meta_commitment=r["meta_commitment"],
+                       redacted=r["redacted"])
             for r in rows_
         ]
         return verify_journal_rows(events, head_, key, format_floor=3, head_required=head_required) is None

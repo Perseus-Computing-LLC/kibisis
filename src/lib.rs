@@ -292,6 +292,16 @@ pub struct AuditEvent {
     pub metadata_json: Option<String>,
     /// Journal layout the row was hashed under; see [`journal::JOURNAL_FORMAT`].
     pub format: u8,
+    /// Per-row 32-byte lowercase hex salt used for format 4 commitments (`None` when redacted or format < 4).
+    pub commitment_salt: Option<String>,
+    /// Format 4 salted commitment to `(scope, category, key)`.
+    pub locator_commitment: Option<String>,
+    /// Format 4 salted commitment to `value_sha256`.
+    pub value_commitment: Option<String>,
+    /// Format 4 salted commitment to canonical `metadata_json`.
+    pub meta_commitment: Option<String>,
+    /// True once a principal redaction cleared this row's cleartext fields.
+    pub redacted: bool,
 }
 
 impl AuditEvent {
@@ -605,17 +615,23 @@ impl InMemoryMemoryVault {
             Some(last) => last.event_hash.clone(),
             None => journal::GENESIS_HASH.to_string(),
         };
-        let event_hash = journal::event_hash_v3(&journal::EventFields {
+        let salt_hex = random_commitment_salt_hex()?;
+        let locator_commitment = journal::locator_commitment_v4(&salt_hex, scope, category, key)
+            .map_err(|e| VaultError::StorageError(e.to_string()))?;
+        let value_commitment = journal::value_commitment_v4(&salt_hex, &value_sha256)
+            .map_err(|e| VaultError::StorageError(e.to_string()))?;
+        let meta_commitment = journal::meta_commitment_v4(&salt_hex, None)
+            .map_err(|e| VaultError::StorageError(e.to_string()))?;
+        let event_hash = journal::event_hash_v4(&journal::EventFieldsV4 {
             sequence,
             timestamp: timestamp as f64,
             action,
-            category,
-            key,
             scope,
-            value_sha256: &value_sha256,
+            locator_commitment: &locator_commitment,
+            value_commitment: &value_commitment,
             prev_hash: &prev_hash,
             author_id,
-            metadata_json: None,
+            meta_commitment: &meta_commitment,
         });
         let head = journal::JournalHead::try_sign(&self.signing_key, sequence, &event_hash)
             .map_err(|e| VaultError::StorageError(format!("cannot sign the audit head: {e}")))?;
@@ -632,6 +648,11 @@ impl InMemoryMemoryVault {
             author_id: author_id.map(str::to_string),
             metadata_json: None,
             format: journal::JOURNAL_FORMAT,
+            commitment_salt: Some(salt_hex),
+            locator_commitment: Some(locator_commitment),
+            value_commitment: Some(value_commitment),
+            meta_commitment: Some(meta_commitment),
+            redacted: false,
         });
         *self
             .audit_head
@@ -639,6 +660,43 @@ impl InMemoryMemoryVault {
             .map_err(|e| VaultError::StorageError(e.to_string()))? = Some(head);
         Ok(())
     }
+}
+
+/// Generate a fresh, unpredictable 32-byte lowercase hex salt for format 4 commitments.
+fn random_commitment_salt_hex() -> Result<String, VaultError> {
+    let mut buf = [0u8; 32];
+    #[cfg(feature = "fips")]
+    {
+        openssl::rand::rand_bytes(&mut buf)
+            .map_err(|e| VaultError::StorageError(format!("OpenSSL CSPRNG failed: {e}")))?;
+    }
+    #[cfg(all(not(feature = "fips"), unix))]
+    {
+        use std::io::Read;
+        let mut f = std::fs::File::open("/dev/urandom")
+            .map_err(|e| VaultError::StorageError(format!("cannot open /dev/urandom: {e}")))?;
+        f.read_exact(&mut buf)
+            .map_err(|e| VaultError::StorageError(format!("cannot read /dev/urandom: {e}")))?;
+    }
+    #[cfg(all(not(feature = "fips"), not(unix)))]
+    {
+        use std::collections::hash_map::RandomState;
+        use std::hash::{BuildHasher, Hasher};
+        let mut seed = Vec::with_capacity(64);
+        for i in 0u64..8 {
+            let mut h = RandomState::new().build_hasher();
+            h.write_u64(i);
+            seed.extend_from_slice(&h.finish().to_le_bytes());
+        }
+        return Ok(sha256_hex(&seed));
+    }
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(64);
+    for b in buf {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    Ok(out)
 }
 
 impl MemoryVault for InMemoryMemoryVault {
@@ -1681,7 +1739,20 @@ mod tests {
             assert_eq!(ev.format, journal::JOURNAL_FORMAT);
             assert_eq!(ev.metadata_json, None);
             assert_eq!(ev.prev_hash, prev);
-            assert_eq!(ev.event_hash, journal::event_hash_v3(&ev.fields()));
+            assert_eq!(
+                ev.event_hash,
+                journal::event_hash_v4(&journal::EventFieldsV4 {
+                    sequence: ev.sequence,
+                    timestamp: ev.timestamp as f64,
+                    action: &ev.action,
+                    scope: &ev.scope,
+                    locator_commitment: ev.locator_commitment.as_deref().unwrap(),
+                    value_commitment: ev.value_commitment.as_deref().unwrap(),
+                    prev_hash: &ev.prev_hash,
+                    author_id: ev.author_id.as_deref(),
+                    meta_commitment: ev.meta_commitment.as_deref().unwrap(),
+                })
+            );
             prev = ev.event_hash.clone();
         }
         assert_eq!(events[4].author_id.as_deref(), Some("alice"));
@@ -1751,7 +1822,7 @@ mod tests {
         }
         assert_eq!(
             vault.verify_audit_journal(),
-            Err(journal::ChainError::HashMismatch { sequence: 2 })
+            Err(journal::ChainError::CommitmentMismatch { sequence: 2 })
         );
         assert!(!vault.verify_audit_chain(None));
 
