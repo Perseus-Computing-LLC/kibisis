@@ -425,7 +425,12 @@ def test_finding_n2_04_a_second_spill_purge_redacts_the_first_ones_journal_redac
     one = v.spill_purge(incident_id="INC-ZEBRA-1", author_id="op-1", values=["first " + SPILL], origin="user")
     assert one["after_check"]["passed"] is True  # control inside the test
     v.remember("notes", "n2", "second " + SPILL, origin="user", author_id="op-1")
-    two = v.spill_purge(incident_id="INC-ZEBRA-2", author_id="op-1", values=["second " + SPILL], pattern="ZEBRA",
+    # The second incident id does not hold the pattern word: an id the pattern matches is refused
+    # (second-pass review E2-05). The pattern still finds the first purge's rows, named INC-ZEBRA-1.
+    with pytest.raises(ValueError, match="incident id matches the pattern"):
+        v.spill_purge(incident_id="INC-ZEBRA-2", author_id="op-1", values=["second " + SPILL], pattern="ZEBRA",
+                      origin="user")
+    two = v.spill_purge(incident_id="INC-STRIPES-2", author_id="op-1", values=["second " + SPILL], pattern="ZEBRA",
                         origin="user")
     try:
         assert two["after_check"]["journal_chain_valid"] is True

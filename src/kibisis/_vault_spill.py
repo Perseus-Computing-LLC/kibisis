@@ -76,9 +76,7 @@ def refuse_ids_that_hold_a_value(
     found. With ``pattern``, an id the pattern matches is refused as well. The comparison is
     case-folded. The refusal names which id, never the value or the pattern.
 
-    The ``spill-purge`` command passes the pattern. ``spill_purge`` itself does not: it compares the
-    ids with the located values only, so a purge whose incident id holds the word its pattern looks
-    for is carried out when it is called through the vault API."""
+    ``spill_purge`` and the ``spill-purge`` command both pass the pattern."""
     needle = pattern.casefold() if isinstance(pattern, str) and pattern else None
     folded_values = [v.casefold() for v in values if isinstance(v, str) and v]
     for label, option, ident in (
@@ -688,7 +686,7 @@ class SpillPurgeMixin:
             reader = self._conn.cursor()
             try:
                 refuse_ids_that_hold_a_value(
-                    incident_id, author_id, self._spill_locate(reader, entries, values, pattern)[0]
+                    incident_id, author_id, self._spill_locate(reader, entries, values, pattern)[0], pattern
                 )
             finally:
                 reader.close()
@@ -702,7 +700,7 @@ class SpillPurgeMixin:
             with self._write_tx() as cursor:
                 located, not_found = self._spill_locate(cursor, entries, values, pattern)
                 # Asked again under the write lock, before the first write: a refusal here rolls back.
-                refuse_ids_that_hold_a_value(incident_id, author_id, located)
+                refuse_ids_that_hold_a_value(incident_id, author_id, located, pattern)
                 for number, value in enumerate(located, 1):
                     val_hash, can_hash = self._digests(value)
                     for copy in self._value_copies(cursor, "*", val_hash, can_hash):

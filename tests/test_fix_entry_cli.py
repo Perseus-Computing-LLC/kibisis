@@ -457,8 +457,8 @@ def test_spill_purge_command_refuses_before_the_question_and_writes_no_evidence(
 
 def test_spill_purge_command_refuses_an_incident_id_the_typed_pattern_matches(tmp_path, monkeypatch, capsys, env):
     """D6, at the command: an incident id the typed pattern matches is refused with exit 2 before
-    "Type the incident id"; the pattern is not printed and nothing is written. (The command makes
-    this comparison; ``spill_purge`` called directly compares the ids with the located values.)"""
+    "Type the incident id"; the pattern is not printed and nothing is written. ``spill_purge``
+    called directly makes the same comparison (next test)."""
     db, ev = tmp_path / "a.sqlite", tmp_path / "ev.json"
     _make(db)
     before = _state(db)
@@ -469,6 +469,24 @@ def test_spill_purge_command_refuses_an_incident_id_the_typed_pattern_matches(tm
     assert not [q for q in run.questions if "incident id" in q]
     assert "qzx7731" not in (run.out + run.err).lower()
     assert _state(db) == before and not ev.exists()
+
+
+def test_spill_purge_method_refuses_an_id_its_pattern_matches_and_writes_nothing(tmp_path, env):
+    """D6, at the vault method: an incident id or an author id the pattern matches is a ValueError
+    that names which id and not the pattern, and the file's rows are as before. Fails at c780216,
+    where the method compared the ids with the located values only."""
+    db = tmp_path / "a.sqlite"
+    _make(db)
+    before = _state(db)
+    vault = SQLiteMemoryVault(str(db), passphrase=PASS_A, auto_gate=False)
+    try:
+        for incident, author, label in (("INC-QZX7731-2", "op", "incident id"), ("INC-2", "op-qzx7731", "author id")):
+            with pytest.raises(ValueError, match=f"the {label} matches the pattern") as refusal:
+                vault.spill_purge(incident_id=incident, author_id=author, pattern="qzx7731", origin="user")
+            assert "qzx7731" not in str(refusal.value).lower().replace(incident.lower(), "").replace(author.lower(), "")
+    finally:
+        vault.close()
+    assert _state(db) == before
 
 
 # === E2-02 / D5: rows and entries that do not exist =================================================

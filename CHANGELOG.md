@@ -28,7 +28,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The `conflicts` listing hides content labelled confidential unless `--show-content` is given, as the
   screen does.
 - `redact-journal` refuses rows that do not exist and a journal that does not verify. `spill-purge` refuses an
-  entry that does not exist, a path with no vault, and an incident id that holds a value being purged.
+  entry that does not exist, a path with no vault, and an incident id or author id that holds a value being
+  purged or that the purge pattern matches (the `spill_purge` method refuses the same ids).
 - The cause recorded with a redaction is a short name (letters, digits, `.`, `_`, `-`; 64 at most), since it
   is written in clear into a row that is never redacted.
 - `merge_conflict_closed` journal rows cannot be redacted: the open-conflict check reads them back.
