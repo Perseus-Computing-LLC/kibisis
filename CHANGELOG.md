@@ -7,6 +7,50 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Redactable journal (journal format 4).** New journal rows commit to their entry name, value digest and
+  metadata under a per-row salt, so `redact_journal_rows` and `python -m kibisis redact-journal` can blank a
+  row's clear fields and the chain still verifies. Rows of formats 1 to 3 are redacted through a record in
+  `audit_redactions`, MAC'd under the vault key and, with `--redaction-key`, co-signed (ECDSA P-384 or
+  Ed25519). The first co-signed redaction pins the public key in `vault_meta`; `python -m kibisis verify`
+  checks the journal and takes `--redaction-pubkey`.
+- **Vault merge.** `python -m kibisis merge` merges two diverged vaults three ways against the state recorded
+  at their last merge; entries changed on both sides become conflict records, listed and resolved with
+  `python -m kibisis conflicts`.
+- **Operator screen.** `python -m kibisis tui` (curses): review queue, merge conflicts, journal and health.
+
+### Changed
+- Formats 1 to 3 journals keep verifying and are not rewritten. A vault opened read-only that an older
+  release wrote is read as it is: the columns and tables it lacks read as empty and the file's bytes do not
+  change.
+- `merge --dry-run` and the `conflicts` listing open read-only. `merge --dry-run` refuses a file that a
+  writable open would first bring up to the current schema, and names what is pending.
+- The `conflicts` listing hides content labelled confidential unless `--show-content` is given, as the
+  screen does.
+- `redact-journal` refuses rows that do not exist and a journal that does not verify. `spill-purge` refuses an
+  entry that does not exist, a path with no vault, and an incident id that holds a value being purged.
+- The cause recorded with a redaction is a short name (letters, digits, `.`, `_`, `-`; 64 at most), since it
+  is written in clear into a row that is never redacted.
+- `merge_conflict_closed` journal rows cannot be redacted: the open-conflict check reads them back.
+- A key file given to `--redaction-key` or `--redaction-pubkey` is parsed when it is read; one that cannot be
+  used (not a key, passphrase-protected) ends the command with exit 2 before anything is changed.
+- `tui` ends with exit 130 on Ctrl-C and puts the terminal back.
+
+### Fixed
+- The defects found by the audit of the three features above before any release carried them (conflict
+  records not checked against the journal, confidentiality labels lost in a merge, a co-signing pin that an
+  older meta MAC did not cover, adoption of a keyless vault that held redacted rows or merge records, an
+  unsigned redaction followed by a signed one leaving the journal unverifiable, and others).
+
+### Known limits
+- The Rust verifier does not check redacted rows of formats 1 to 3, takes no format floor and no fractional
+  timestamp; a vault that used the older-row redaction path is verified by the Python verifier only. The two
+  verifiers also decide a small set of malformed journals differently.
+- An unkeyed vault keeps the plain SHA-256 of a purged value in its journal. Exported format 4 events cannot
+  be verified outside the vault. The screen has no tombstone or spill-purge view and does not show a
+  candidate's author. A vault still under the older meta MAC can have its journal high-water mark lowered by
+  someone who can write the file and holds an older copy of that MAC.
+
 ## [0.1.0-alpha.23] - 2026-12-07
 
 ### Fixed
