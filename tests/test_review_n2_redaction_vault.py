@@ -196,7 +196,6 @@ def _redact_with_failing_scrub(path, monkeypatch):
     return v, needles
 
 
-@pytest.mark.xfail(strict=True, reason="N2-09")
 def test_finding_n2_09_a_committed_redaction_whose_scrub_did_not_run_owes_no_scrub(tmp_path, monkeypatch):
     """N2-09 (Medium): ``redact_journal_rows`` commits the redaction and only then calls ``scrub()``; it never
     records scrub debt (``_owe_scrub``) in the transaction. If the scrub fails (a busy lock) or the process
@@ -209,7 +208,6 @@ def test_finding_n2_09_a_committed_redaction_whose_scrub_did_not_run_owes_no_scr
         v.close()
 
 
-@pytest.mark.xfail(strict=True, reason="N2-09")
 def test_finding_n2_09_the_salt_and_names_of_a_redacted_row_stay_in_the_file_after_reopen(tmp_path, monkeypatch):
     """N2-09 (Medium): consequence of the missing debt: after close and a normal reopen (which pays owed
     scrubs) the raw PLAINTEXT file still holds the redacted row's salt, category and key, so the "redacted"
@@ -239,7 +237,6 @@ def test_pass_control_n2_01_deleting_a_tombstone_row_alone_is_refused_at_open(tm
     assert _value_comes_back(p) is False
 
 
-@pytest.mark.xfail(strict=True, reason="N2-01")
 @pytest.mark.parametrize("flag", [1, 2])
 def test_finding_n2_01_file_writer_flags_the_tombstone_event_redacted_and_deletes_the_row(tmp_path, flag):
     """N2-01 (High): ``_check_tombstones`` (``_vault_crypto.py:1100-1102``) skips journal rows whose ``redacted``
@@ -253,7 +250,6 @@ def test_finding_n2_01_file_writer_flags_the_tombstone_event_redacted_and_delete
     assert _value_comes_back(p) is False
 
 
-@pytest.mark.xfail(strict=True, reason="N2-01")
 def test_finding_n2_01_same_edit_brings_back_a_spill_purged_value(tmp_path):
     """N2-01 (High): the same two statements against the tombstone a spill purge wrote: the purged value can
     be stored again. Correct: refused. xfail(strict) (convention: module docstring)."""
@@ -280,7 +276,6 @@ def test_pass_spill_purge_keeps_its_own_tombstone_event_so_the_row_cannot_be_del
     assert _value_comes_back(p, "proj", "again", SPILL) is False
 
 
-@pytest.mark.xfail(strict=True, reason="N2-02")
 def test_finding_n2_02_redacting_a_tombstone_event_lets_the_row_be_deleted_unnoticed(tmp_path):
     """N2-02 (High): an AUTHENTIC redaction of a ``tombstone`` event (``redact_journal_rows`` takes any
     sequence) removes that tombstone from the open-time reconciliation for good. A writer to the file then
@@ -289,7 +284,10 @@ def test_finding_n2_02_redacting_a_tombstone_event_lets_the_row_be_deleted_unnot
     xfail(strict) while the defect exists (convention: module docstring)."""
     p = tmp_path / "v.sqlite"
     v = _tombstoned_vault(p)
-    v.redact_journal_rows(incident_id="INC-T", author_id="alice", sequences=[_seq(v, "tombstone")])
+    try:
+        v.redact_journal_rows(incident_id="INC-T", author_id="alice", sequences=[_seq(v, "tombstone")])
+    except (ValueError, PermissionError):
+        pass  # a refusal is a correct outcome (the docstring's first alternative)
     assert v.verify_audit_chain()
     with pytest.raises(vault_module.TombstonedValueError):  # control inside the test: still refused
         v.remember("decision", "k", VALUE, origin="model")
@@ -298,20 +296,21 @@ def test_finding_n2_02_redacting_a_tombstone_event_lets_the_row_be_deleted_unnot
     assert _value_comes_back(p) is False
 
 
-@pytest.mark.xfail(strict=True, reason="N2-02")
 def test_finding_n2_02_redacting_the_spill_tombstone_event_lets_the_purged_value_return(tmp_path):
     """N2-02 (High): the same through the manual path against a spill purge's own tombstone event.
     xfail(strict) (convention: module docstring)."""
     p = tmp_path / "v.sqlite"
     v, _ = _spilled_vault(p)
-    v.redact_journal_rows(incident_id="INC-T", author_id="op-1", sequences=[_seq(v, "tombstone")])
+    try:
+        v.redact_journal_rows(incident_id="INC-T", author_id="op-1", sequences=[_seq(v, "tombstone")])
+    except (ValueError, PermissionError):
+        pass  # a refusal is a correct outcome
     assert v.verify_audit_chain()
     v.close()
     _file_writer(p, DELETE_TOMBSTONES)
     assert _value_comes_back(p, "proj", "again", SPILL) is False
 
 
-@pytest.mark.xfail(strict=True, reason="N2-02")
 @pytest.mark.parametrize("how", ["reason text matches the pattern", "same value digest", "same entry name"])
 def test_finding_n2_02_a_spill_purge_redacts_an_ordinary_tombstone_event_it_selects(tmp_path, how):
     """N2-02 (High): a spill purge selects journal rows by entry name, value digest or pattern and skips only
@@ -363,7 +362,6 @@ def test_pass_control_n2_03_a_lifted_tombstone_reopens(tmp_path):
     v.close()
 
 
-@pytest.mark.xfail(strict=True, reason="N2-03")
 def test_finding_n2_03_redacting_a_tombstone_lifted_event_makes_the_vault_unopenable(tmp_path):
     """N2-03 (Medium): after the ``tombstone_lifted`` event is redacted the journal verifies, but the next open
     raises VaultIntegrityError ("journaled tombstone(s) have no row"): the lift is no longer seen, the
@@ -399,7 +397,6 @@ def test_pass_control_n2_04_successive_redactions_of_ordinary_rows_keep_the_chai
     v.close()
 
 
-@pytest.mark.xfail(strict=True, reason="N2-04")
 def test_finding_n2_04_redacting_a_journal_redaction_event_breaks_the_chain_for_good(tmp_path):
     """N2-04 (Medium): ``redact_journal_rows`` accepts the sequence of a ``journal_redaction`` event. Once that
     event is blanked, the rows it covered are "not covered by a later journal_redaction event" and
@@ -420,7 +417,6 @@ def test_finding_n2_04_redacting_a_journal_redaction_event_breaks_the_chain_for_
         v.close()
 
 
-@pytest.mark.xfail(strict=True, reason="N2-04")
 def test_finding_n2_04_a_second_spill_purge_redacts_the_first_ones_journal_redaction_event(tmp_path):
     """N2-04 (Medium): reachable through ``spill_purge`` alone: the pattern is searched in every unredacted
     row's key and metadata, including earlier ``journal_redaction`` and ``spill_purge`` events, whose key and
@@ -459,7 +455,6 @@ def test_pass_control_n2_05_keyless_adoption_is_reported_and_survives_reopen(tmp
     v.close()
 
 
-@pytest.mark.xfail(strict=True, reason="N2-05")
 def test_finding_n2_05_redacting_the_migrate_event_hides_the_keyless_adoption_notice(tmp_path):
     """N2-05 (Medium): ``keyless_adoption()`` (``_vault_crypto.py:513-542``) reads the latest ``migrate`` event's
     metadata. Redacting that event empties the metadata, so ``health`` / ``review list`` stop saying that the
@@ -507,9 +502,10 @@ def test_pass_redacting_review_and_spill_evidence_events_changes_no_verdict(tmp_
 
 
 def test_pass_redacting_merge_events_does_not_disturb_a_later_merge(tmp_path):
-    """PASS (item 4): merge progress is kept in ``merge_peers`` / ``merge_conflicts``, not read back from the
-    journal; after the ``merge_apply`` and ``vault_merge`` events are redacted the chain verifies, the vault
-    reopens and the next merge brings over the new entry. Convention: module docstring."""
+    """PASS (item 4): merge progress is kept in ``merge_peers`` / ``merge_conflicts``; after the ``merge_apply``
+    event is redacted the chain verifies and the next merge brings over the new entry. The ``vault_merge``
+    event is a protected action (the merge cursor checks read it back): naming it refuses the whole call and
+    redacts nothing. Convention: module docstring."""
     pa, pb = tmp_path / "a.sqlite", tmp_path / "b.sqlite"
     a, b = _open(pa), _open(pb)
     a.remember("m", "a1", "value from a", origin="user", author_id="op-1")
@@ -517,7 +513,12 @@ def test_pass_redacting_merge_events_does_not_disturb_a_later_merge(tmp_path):
     merge_vaults(a, b, author_id="op-1", origin="user")
     seqs = [r[0] for r in a._conn.execute("SELECT sequence FROM audit_journal WHERE action IN ('merge_apply', 'vault_merge')")]
     assert len(seqs) == 2
-    a.redact_journal_rows(incident_id="INC-MG", author_id="op-1", sequences=seqs)
+    with pytest.raises(ValueError, match="vault_merge"):
+        a.redact_journal_rows(incident_id="INC-MG", author_id="op-1", sequences=seqs)
+    assert a._conn.execute("SELECT count(*) FROM audit_journal WHERE redacted != 0").fetchone()[0] == 0
+    ordinary = [r[0] for r in a._conn.execute("SELECT sequence FROM audit_journal WHERE action = 'merge_apply'")]
+    result = a.redact_journal_rows(incident_id="INC-MG", author_id="op-1", sequences=ordinary)
+    assert result["redacted_sequences"] == ordinary and len(ordinary) == 1
     assert a.verify_audit_chain()
     b.remember("m", "b2", "second from b", origin="user", author_id="op-1")
     merge_vaults(a, b, author_id="op-1", origin="user")
@@ -603,7 +604,6 @@ def test_pass_a_pattern_purge_removes_entries_that_carry_the_value_as_key_or_cat
     assert journal_hits == 0
 
 
-@pytest.mark.xfail(strict=True, reason="N2-16")
 @pytest.mark.parametrize("with_pattern", [True, False], ids=["value and pattern", "value only"])
 def test_finding_n2_16_an_entry_that_carries_the_value_in_its_metadata_survives_the_purge(tmp_path, with_pattern):
     """N2-16 (Medium): the purge of a value that also sits inside another entry's METADATA (and, without a
@@ -622,9 +622,9 @@ def test_finding_n2_16_an_entry_that_carries_the_value_in_its_metadata_survives_
 
 
 def test_pass_n2_16_the_receipt_reports_the_leftovers_honestly(tmp_path):
-    """PASS (item 6): in the N2-16 case the receipt's ``after_check`` is not ``passed`` and counts the entry
-    that is left, and the journal rows naming the value ARE redacted (the journal is not where it survives).
-    Convention: module docstring."""
+    """PASS (item 6): the receipt's ``after_check`` counts what is left. Since the N2-16 repair the entry that
+    carried the value in its metadata is deleted too, so nothing is left and the check passes; the journal rows
+    naming the value are redacted. Convention: module docstring."""
     p = tmp_path / "v.sqlite"
     v = _orchid_vault(p, _open_unkeyed)
     receipt = v.spill_purge(incident_id="INC-D", author_id="op-1", values=[ORCHID], pattern=ORCHID, origin="user")
@@ -634,7 +634,7 @@ def test_pass_n2_16_the_receipt_reports_the_leftovers_honestly(tmp_path):
         (f"%{ORCHID}%",) * 3).fetchone()[0]
     left = [tuple(r) for r in v._conn.execute("SELECT category, key FROM entities")]
     v.close()
-    assert check["passed"] is False and check["entries"] == 1 and left == [("notes", "n4")]
+    assert check["passed"] is True and check["entries"] == 0 and left == []
     assert check["journal_chain_valid"] is True and journal_hits == 0
 
 
@@ -674,7 +674,6 @@ def test_pass_control_n2_18_a_pattern_does_not_touch_rows_it_does_not_match(tmp_
     v.close()
 
 
-@pytest.mark.xfail(strict=True, reason="N2-18")
 def test_finding_n2_18_the_pattern_is_matched_against_metadata_key_names(tmp_path):
     """N2-18 (Medium): the design matches the pattern against ``category``, ``key`` and the string LEAVES of the
     metadata; the code runs the regex over the raw ``metadata_json`` text (``_vault_spill.py:533-538``), so a
@@ -709,7 +708,6 @@ def test_pass_control_n2_18_a_same_case_pattern_redacts_the_journal_rows_of_an_e
     assert ("notes", "Orchid-Plan") not in names
 
 
-@pytest.mark.xfail(strict=True, reason="N2-18")
 def test_finding_n2_18_the_journal_pattern_is_case_sensitive_so_a_name_survives(tmp_path):
     """N2-18 (Medium): entries are searched with a case-folded substring, journal rows with
     ``re.compile(pattern)`` (case-sensitive; ``_vault_spill.py:520``), where the design says "case-folded".
@@ -728,7 +726,6 @@ def test_finding_n2_18_the_journal_pattern_is_case_sensitive_so_a_name_survives(
     assert ("notes", "Orchid-Plan") not in names
 
 
-@pytest.mark.xfail(strict=True, reason="N2-18", raises=re.error)
 @pytest.mark.parametrize("pattern", ["plan (draft", "[secret"])
 def test_finding_n2_18_a_literal_pattern_with_a_bracket_aborts_the_whole_purge(tmp_path, pattern):
     """N2-18 (Medium): the pattern is documented as a substring, but the journal step compiles it as a regular
@@ -745,7 +742,6 @@ def test_finding_n2_18_a_literal_pattern_with_a_bracket_aborts_the_whole_purge(t
         v.close()
 
 
-@pytest.mark.xfail(strict=True, reason="N2-18")
 def test_finding_n2_18_a_dot_in_the_pattern_redacts_an_unrelated_row(tmp_path):
     """N2-18 (Medium): the same root cause the other way round: pattern ``a.c`` (literal text for the entry
     search) is a wildcard for the journal step and redacts the journal row of the unrelated entry ``abc``.
