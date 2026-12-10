@@ -59,8 +59,11 @@ def mode(request, monkeypatch):
         monkeypatch.setenv("KIBISIS_ALLOW_PLAINTEXT", "1")
     else:
         pytest.importorskip("sqlcipher3")
-    logging.getLogger("kibisis").setLevel(logging.ERROR)
-    return request.param
+    logger = logging.getLogger("kibisis")
+    level = logger.level
+    logger.setLevel(logging.ERROR)
+    yield request.param
+    logger.setLevel(level)  # left at ERROR, later tests that read the library's warnings saw none
 
 
 def _raw(path, mode):
@@ -112,6 +115,21 @@ def _keyed(tmp_path: Path, name: str = "keyed.sqlite", *, with_id: bool = True):
     finally:
         v.close()
     return path, vid
+
+
+def _strip_vault_id(path: Path, mode: str) -> None:
+    """Make ``path`` what a vault written before R8 is: no ``vault_id`` row, and a full-set meta MAC over the
+    other values, written with the vault's own signing key. (Since the SIDE-02 repair every writable open of a
+    keyed vault assigns the id, so ``_keyed(with_id=False)`` no longer builds such a file.)"""
+    v = _open(path)
+    try:
+        fields = v._meta_mac_fields()
+        fields["vault_id"] = None
+        mac = vault_meta_mac(v._signing_key, fields)
+    finally:
+        v.close()
+    _edit(path, mode, "DELETE FROM vault_meta WHERE key = 'vault_id'")
+    _edit(path, mode, "UPDATE vault_meta SET value = ? WHERE key = 'meta_mac'", (mac,))
 
 
 def _saltless(tmp_path: Path, mode: str, name: str) -> Path:
@@ -180,21 +198,30 @@ def test_pass_side_saltless_file_with_a_variant_meta_key_is_refused_and_named_on
 def test_pass_side_keyed_vault_reads_the_text_row_when_a_variant_row_is_added(tmp_path, mode):
     """Convention above: this check holds. On an existing keyed vault, a second row for the same name stored under
     a BLOB / upper-case / trailing-NUL / trailing-space key with another value is never read in place of the TEXT
-    row: the vault opens on its own values, the meta MAC still verifies, the identity is unchanged, the journal
-    verifies. (The stray row is not reported either: see SIDE-10 in the notes.)"""
+    row. Since the #56 / SIDE-16 repair: the row under a BLOB key is refused at open (a key that is not text),
+    and with a row under one of the three text variants the vault opens on its own values (the meta MAC still
+    verifies, the identity is unchanged, the journal verifies) and names the row in ``vault_meta_stray_keys``."""
     base, vid = _keyed(tmp_path)
     wrong = []
+    unreported = []
     for key in META_KEYS:
         for variant in VARIANTS:
             path = _copy(base, tmp_path / f"d-{key}-{variant}.sqlite")
             _edit(path, mode, "INSERT INTO vault_meta (key, value) VALUES (?, ?)", (_variant(key, variant), "999"))
+            if variant == "blob":
+                with pytest.raises(VaultIntegrityError, match="key that is not text"):
+                    _open(path)
+                continue
             v = _open(path)
             try:
                 if v.vault_id != vid or not v.verify_audit_chain() or v.get("doc", "k1").content != "value one":
                     wrong.append((key, variant))
+                if v.vault_meta_stray_keys != [repr(_variant(key, variant))]:
+                    unreported.append((key, variant, v.vault_meta_stray_keys))
             finally:
                 v.close()
     assert wrong == []
+    assert unreported == []
 
 
 def test_pass_side_keyed_vault_refuses_a_bound_row_moved_under_a_blob_key(tmp_path, mode):
@@ -226,6 +253,7 @@ def test_pass_side_vault_id_delete_change_copy_and_add_are_refused_by_the_meta_m
     ("meta MAC does not cover"). A deleted ``vault_id`` is therefore not regenerated at the next open."""
     base, vid = _keyed(tmp_path)
     none, _ = _keyed(tmp_path, "none.sqlite", with_id=False)
+    _strip_vault_id(none, mode)  # a pre-R8 file: every writable open now assigns the id (SIDE-02)
     assert _rows(none, mode, "SELECT count(*) FROM vault_meta WHERE key = 'vault_id'")[0][0] == 0
     cases = {
         "delete": (base, "DELETE FROM vault_meta WHERE key = 'vault_id'", ()),
@@ -259,7 +287,6 @@ def test_pass_side_control_raw_clone_with_an_id_is_refused_by_merge(tmp_path, mo
         c.close()
 
 
-@pytest.mark.xfail(strict=True, reason="SIDE-01: vault_id re-stored as a BLOB keeps the meta MAC valid but reads as another id")
 def test_side01_vault_id_stored_as_blob_must_not_change_the_identity(tmp_path, mode):
     """SIDE-01 (convention above: asserts the secure behaviour, xfail while the defect exists). A writer without
     the key re-stores the ``vault_id`` VALUE as a BLOB holding the same bytes. ``vault_meta_mac`` decodes bytes to
@@ -278,7 +305,6 @@ def test_side01_vault_id_stored_as_blob_must_not_change_the_identity(tmp_path, m
         c.close()
 
 
-@pytest.mark.xfail(strict=True, reason="SIDE-01: a raw clone whose vault_id was re-stored as a BLOB merges with its original")
 def test_side01_raw_clone_with_blob_vault_id_must_not_merge_with_its_original(tmp_path, mode):
     """SIDE-01, consequence (convention above). The clone of the control above, after the same one-statement edit,
     must still be refused by ``merge_from`` (or by the open)."""
@@ -297,7 +323,6 @@ def test_side01_raw_clone_with_blob_vault_id_must_not_merge_with_its_original(tm
         a.close()
 
 
-@pytest.mark.xfail(strict=True, reason="SIDE-02: vault_id is created lazily at the first merge, not at the first writable open")
 def test_side02_first_writable_open_assigns_the_vault_id(tmp_path, mode):
     """SIDE-02 (convention above). Design 4.1: ``vault_meta.vault_id`` is assigned on the first writable open.
     Correct behaviour: after a vault is created, written to and closed, the row exists."""
@@ -305,7 +330,6 @@ def test_side02_first_writable_open_assigns_the_vault_id(tmp_path, mode):
     assert _rows(path, mode, "SELECT count(*) FROM vault_meta WHERE key = 'vault_id'")[0][0] == 1
 
 
-@pytest.mark.xfail(strict=True, reason="SIDE-02: a raw copy taken before the first merge gets its own vault_id and merges with its original")
 def test_side02_raw_copy_taken_before_the_first_merge_must_be_refused(tmp_path, mode):
     """SIDE-02, consequence (convention above). A raw file copy of a vault that never merged has no ``vault_id``;
     each file invents its own at the merge, so the same-vault refusal does not fire. Correct behaviour: refused,
@@ -321,7 +345,6 @@ def test_side02_raw_copy_taken_before_the_first_merge_must_be_refused(tmp_path, 
         c.close()
 
 
-@pytest.mark.xfail(strict=True, reason="SIDE-02: a read-only vault without a vault_id reports a new random id on every read")
 def test_side02_read_only_vault_reports_a_stable_vault_id(tmp_path, mode):
     """SIDE-02, consequence (convention above). A read-only open of a vault that has no ``vault_id`` cannot store
     one; the property then returns a fresh UUID on every access. Correct behaviour: a stable value (or a refusal).
@@ -341,11 +364,13 @@ def test_side02_read_only_vault_reports_a_stable_vault_id(tmp_path, mode):
 
 
 def test_pass_side_vault_id_of_a_pre_r8_vault_is_created_with_its_mac_in_one_transaction(tmp_path, mode):
-    """Convention above: this check holds. A vault with no ``vault_id`` (what a pre-R8 vault is) gets one at the
-    first read of ``vault.vault_id`` on a writable vault; the row and the re-signed meta MAC are written in the
-    same ``_write_tx`` (_vault_merge.py:120-126), so the file reopens and the MAC covers the id (changing it is
-    refused)."""
+    """Convention above: this check holds. A vault with no ``vault_id`` (what a pre-R8 vault is) gets one at its
+    first writable open (since the SIDE-02 repair; before, at the first read of ``vault.vault_id``); the row and
+    the re-signed meta MAC are written in the same ``_write_tx`` (``_ensure_vault_id``), so the file reopens and
+    the MAC covers the id (changing it is refused)."""
     path, _ = _keyed(tmp_path, with_id=False)
+    _strip_vault_id(path, mode)
+    assert _rows(path, mode, "SELECT count(*) FROM vault_meta WHERE key = 'vault_id'")[0][0] == 0
     before = _rows(path, mode, "SELECT value FROM vault_meta WHERE key = 'meta_mac'")[0][0]
     v = _open(path)
     try:
@@ -405,7 +430,6 @@ def test_pass_side_control_foreign_vault_id_is_refused_under_the_full_set_mac(tm
         _open(path)
 
 
-@pytest.mark.xfail(strict=True, reason="SIDE-03: a replayed legacy meta MAC lets a file writer choose vault_id; the open re-signs it")
 def test_side03_legacy_mac_replay_must_not_sign_a_chosen_vault_id(tmp_path, mode):
     """SIDE-03 (convention above). The legacy key set never covered ``vault_id``. A writer who holds the vault's
     old legacy ``meta_mac`` value puts it back and replaces ``vault_id``; ``_verify_meta_mac`` accepts the legacy
@@ -496,7 +520,6 @@ def _drop_meta_primary_key(path, mode):
     conn.close()
 
 
-@pytest.mark.xfail(strict=True, reason="SIDE-14: vault_meta without its PRIMARY KEY freezes journal_high_water; a later journal rollback is continued")
 def test_side14_vault_meta_without_primary_key_must_not_freeze_the_high_water_mark(tmp_path, mode):
     """SIDE-14 (convention above). ``_set_meta`` is ``INSERT OR REPLACE`` and ``_meta`` takes the first row for a
     key. A writer without the key recreates ``vault_meta`` without its PRIMARY KEY, changing no value: the open

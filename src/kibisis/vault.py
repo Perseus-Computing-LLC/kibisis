@@ -414,6 +414,10 @@ class SQLiteMemoryVault(
         #: A quorum a person had pinned that was dropped because a legacy meta MAC never covered it (R5-4);
         #: a pinning open that names no quorum will not pin below it. None once a verdict pins again.
         self.quorum_dropped_from: Optional[int] = None
+        #: ``vault_meta`` keys of a keyed vault that the library never writes (an upper-case name, a
+        #: trailing NUL or space), as ``repr`` strings. Nothing reads such a row; it is reported here
+        #: and logged at WARNING at every open (``_check_vault_meta``).
+        self.vault_meta_stray_keys: List[str] = []
         self._meta_mac_legacy = False  # True while the meta MAC verifies only over the pre-quorum key set
         if verification_quorum is None:
             from .config import parse_verification_quorum  # config imports this module
@@ -555,16 +559,20 @@ class SQLiteMemoryVault(
             # keyed vault reset to look never-keyed, R5-1); and the a5 discriminator, which refuses a keyed
             # file reset to look like 0.1.0a5 and hands over a genuine a5 file's derived keys.
             try:
-                self._refuse_keyed_records_without_salt()
-                self._refuse_unadopted_keyless_rows()
-                # With FIPS required, a vault that already has a salt and was not created with FIPS
-                # required was refused by _connect, before the journal mode was touched. Asked again
-                # here so the order does not rest on _connect alone: before _init_schema, so a file
-                # with an older schema is not brought up to this one and then refused, and before
-                # the a5 check below derives anything from the passphrase.
-                if self._require_fips and self._has_meta_key("kdf_salt"):
-                    self._refuse_subkeys_outside_fips()
-                prechecked = self._refuse_unless_genuine_a5(passphrase)
+                # One read transaction for all of them (_read_snapshot): another process creating this
+                # vault right now commits its first records between two of these questions.
+                with self._read_snapshot():
+                    self._check_vault_meta()
+                    self._refuse_keyed_records_without_salt()
+                    self._refuse_unadopted_keyless_rows()
+                    # With FIPS required, a vault that already has a salt and was not created with FIPS
+                    # required was refused by _connect, before the journal mode was touched. Asked again
+                    # here so the order does not rest on _connect alone: before _init_schema, so a file
+                    # with an older schema is not brought up to this one and then refused, and before
+                    # the a5 check below derives anything from the passphrase.
+                    if self._require_fips and self._has_meta_key("kdf_salt"):
+                        self._refuse_subkeys_outside_fips()
+                    prechecked = self._refuse_unless_genuine_a5(passphrase)
             except BaseException:
                 self._conn.close()
                 if converted_temp is not None:
@@ -613,6 +621,9 @@ class SQLiteMemoryVault(
                     self._prechecked_keys = None
                     self._keyed = True
                     self._upgrade_integrity()
+                    # Every record is checked and current: the vault gets its identity now, at its first
+                    # writable open, signed in the same transaction (a new vault: this one).
+                    self._ensure_vault_id()
                 # After the integrity records are checked: the stored quorum is one of the values the meta
                 # MAC covers, so it is adopted, compared or raised (and re-signed) only once the MAC held.
                 self._persist_verification_quorum()
@@ -929,12 +940,15 @@ class SQLiteMemoryVault(
                 self._conn.execute(f"PRAGMA cache_size = -{self._cache_mb * 1024}")
             if not self._conn.execute("SELECT name FROM sqlite_master WHERE name = 'entities'").fetchone():
                 raise ValueError(f"{self.db_path} is not a kibisis vault (no entities table)")
-            if not self._has_meta_key("kdf_salt"):
-                self._refuse_keyed_records_without_salt(sealed_rows=bool(passphrase))
+            with self._read_snapshot():  # one state of the file for these checks, as in the writable open
                 if passphrase:
-                    # The same door as the writable open (R5-1): a plain file with rows and no salt is served
-                    # as the plaintext vault it is only when the caller opted in to adopting it.
-                    self._refuse_unadopted_keyless_rows()
+                    self._check_vault_meta()
+                if not self._has_meta_key("kdf_salt"):
+                    self._refuse_keyed_records_without_salt(sealed_rows=bool(passphrase))
+                    if passphrase:
+                        # The same door as the writable open (R5-1): a plain file with rows and no salt is
+                        # served as the plaintext vault it is only when the caller opted in to adopting it.
+                        self._refuse_unadopted_keyless_rows()
             if passphrase and self._has_meta_key("kdf_salt"):
                 self._was_keyed = True
                 salt = bytes(self._meta("kdf_salt"))
@@ -1253,12 +1267,74 @@ class SQLiteMemoryVault(
 
     def _configure_db(self) -> None:
         if self.db_path != ":memory:":
-            self._conn.execute("PRAGMA journal_mode = WAL")
+            self._switch_to_wal()
             # FULL: in WAL mode a commit is fsynced before it returns, so a write reported as committed
             # (an AML Add's success, a review verdict, a tombstone) survives an OS crash or power loss.
             # NORMAL only syncs at checkpoints, and a committed transaction could roll back.
             self._conn.execute("PRAGMA synchronous = FULL")
         self._conn.execute("PRAGMA foreign_keys = ON")
+
+    #: How long the switch to WAL waits for another opener, in seconds: the busy timeout the connection
+    #: is opened with (``timeout=30.0`` in ``_connect``).
+    _WAL_SWITCH_TIMEOUT = 30.0
+
+    def _switch_to_wal(self) -> None:
+        """Put the file in WAL mode, waiting for other openers instead of failing (#57).
+
+        The switch needs the file to itself, and SQLite does not run the connection's busy timeout for
+        it: with several processes opening a new file together, all but one got ``database is locked``
+        at once. Only one of them has to do the switch. The others wait here, for as long as the busy
+        timeout would have made them wait, and go on as soon as the file is in WAL mode, whoever put
+        it there. A file already in WAL mode is left alone; no lock is asked for."""
+        deadline = time.monotonic() + self._WAL_SWITCH_TIMEOUT
+        pause = 0.002
+        while True:
+            try:
+                current = self._conn.execute("PRAGMA journal_mode").fetchone()
+                if current is not None and str(current[0]).lower() == "wal":
+                    return
+                self._conn.execute("PRAGMA journal_mode = WAL").fetchone()
+                return
+            except sqlcipher3.OperationalError as error:
+                if "locked" not in str(error) or time.monotonic() >= deadline:
+                    raise
+            time.sleep(pause)
+            pause = min(pause * 2, 0.05)
+
+    def _add_column(self, table: str, definition: str) -> None:
+        """``ALTER TABLE table ADD COLUMN definition`` for ``_init_schema`` (#57).
+
+        The callers hold the write lock (``_columns_to_extend``), so two openers do not add the same
+        column. Should the statement still fail with ``duplicate column name``, that counts as done
+        only when the schema, read again, has the column; anything else is raised."""
+        try:
+            self._conn.execute(f"ALTER TABLE {table} ADD COLUMN {definition}")
+        except sqlcipher3.OperationalError as error:
+            if "duplicate column name" not in str(error):
+                raise
+            present = {r[1] for r in self._conn.execute(f"PRAGMA table_info({table})").fetchall()}
+            if definition.split()[0] not in present:
+                raise
+
+    @contextlib.contextmanager
+    def _read_snapshot(self) -> Iterator[None]:
+        """Run the block's reads against one state of the file (#57).
+
+        The checks an open makes before it writes anything ask several questions in a row (is there a
+        salt; if not, what else is there). With another process committing a new vault's first records
+        between two of them, the answers came from two states: "no salt" from before the commit, "a key
+        check and a meta MAC" from after it, and the open refused a file nobody had edited. Inside a
+        read transaction every statement sees the state the first one saw. Nothing is written here:
+        the transaction is always rolled back."""
+        if self._conn.in_transaction:
+            yield
+            return
+        self._conn.execute("BEGIN")
+        try:
+            yield
+        finally:
+            if self._conn.in_transaction:
+                self._conn.rollback()
 
     def _columns_to_extend(self, table: str, wanted: Tuple[str, ...]) -> set:
         """The columns ``table`` has, read so that the caller may add the ``wanted`` ones it lacks (#57).
@@ -1311,32 +1387,30 @@ class SQLiteMemoryVault(
                 "tenant_sig", "supersedes", "superseded_by", "origin", "source_ref", "confidence",
             ))
             if "is_encrypted" not in cols:
-                self._conn.execute("ALTER TABLE entities ADD COLUMN is_encrypted INTEGER NOT NULL DEFAULT 0")
+                self._add_column("entities", "is_encrypted INTEGER NOT NULL DEFAULT 0")
             if "encrypted_envelope_json" not in cols:
-                self._conn.execute("ALTER TABLE entities ADD COLUMN encrypted_envelope_json TEXT DEFAULT NULL")
+                self._add_column("entities", "encrypted_envelope_json TEXT DEFAULT NULL")
             if "scope" not in cols:
-                self._conn.execute("ALTER TABLE entities ADD COLUMN scope TEXT NOT NULL DEFAULT 'default'")
+                self._add_column("entities", "scope TEXT NOT NULL DEFAULT 'default'")
             if "epistemic_state" not in cols:
-                self._conn.execute("ALTER TABLE entities ADD COLUMN epistemic_state TEXT NOT NULL DEFAULT 'verified'")
+                self._add_column("entities", "epistemic_state TEXT NOT NULL DEFAULT 'verified'")
             if "valid_from" not in cols:
-                self._conn.execute("ALTER TABLE entities ADD COLUMN valid_from REAL DEFAULT NULL")
+                self._add_column("entities", "valid_from REAL DEFAULT NULL")
             if "valid_until" not in cols:
-                self._conn.execute("ALTER TABLE entities ADD COLUMN valid_until REAL DEFAULT NULL")
+                self._add_column("entities", "valid_until REAL DEFAULT NULL")
             if "tenant_sig" not in cols:
-                self._conn.execute("ALTER TABLE entities ADD COLUMN tenant_sig TEXT DEFAULT NULL")
+                self._add_column("entities", "tenant_sig TEXT DEFAULT NULL")
             if "supersedes" not in cols:
-                self._conn.execute("ALTER TABLE entities ADD COLUMN supersedes TEXT DEFAULT NULL")
+                self._add_column("entities", "supersedes TEXT DEFAULT NULL")
             if "superseded_by" not in cols:
-                self._conn.execute("ALTER TABLE entities ADD COLUMN superseded_by TEXT DEFAULT NULL")
+                self._add_column("entities", "superseded_by TEXT DEFAULT NULL")
             if "origin" not in cols:
                 # Rows that predate provenance read as 'unknown'; nothing claims they were a person's.
-                self._conn.execute(
-                    "ALTER TABLE entities ADD COLUMN origin TEXT NOT NULL DEFAULT 'unknown' " + _ORIGIN_CHECK
-                )
+                self._add_column("entities", "origin TEXT NOT NULL DEFAULT 'unknown' " + _ORIGIN_CHECK)
             if "source_ref" not in cols:
-                self._conn.execute("ALTER TABLE entities ADD COLUMN source_ref TEXT DEFAULT NULL")
+                self._add_column("entities", "source_ref TEXT DEFAULT NULL")
             if "confidence" not in cols:
-                self._conn.execute("ALTER TABLE entities ADD COLUMN confidence REAL DEFAULT NULL")
+                self._add_column("entities", "confidence REAL DEFAULT NULL")
 
             # Covering B-Tree index for bitemporal point-in-time and interval queries
             self._conn.execute(
@@ -1416,24 +1490,22 @@ class SQLiteMemoryVault(
                 ("canonical_sha256", "scope", "sealed_digests", "origin_class", "tombstone_mac"),
             )
             if "canonical_sha256" not in tomb_cols:
-                self._conn.execute("ALTER TABLE rejected_value_tombstones ADD COLUMN canonical_sha256 TEXT NOT NULL DEFAULT ''")
+                self._add_column("rejected_value_tombstones", "canonical_sha256 TEXT NOT NULL DEFAULT ''")
             if "scope" not in tomb_cols:
-                self._conn.execute("ALTER TABLE rejected_value_tombstones ADD COLUMN scope TEXT NOT NULL DEFAULT 'default'")
+                self._add_column("rejected_value_tombstones", "scope TEXT NOT NULL DEFAULT 'default'")
             if "sealed_digests" not in tomb_cols:
                 # A vault with a passphrase keeps a tombstone's plain digests sealed here, so a snapshot can
                 # carry the tombstone to another vault that has the same passphrase.
-                self._conn.execute("ALTER TABLE rejected_value_tombstones ADD COLUMN sealed_digests TEXT DEFAULT NULL")
+                self._add_column("rejected_value_tombstones", "sealed_digests TEXT DEFAULT NULL")
             if "origin_class" not in tomb_cols:
                 # The K-R1 class of the request that made the tombstone. Rows from before the column
                 # existed were made by callers that vouched (no origin), so they stay principal-class.
-                self._conn.execute(
-                    "ALTER TABLE rejected_value_tombstones ADD COLUMN origin_class TEXT NOT NULL DEFAULT 'principal'"
-                )
+                self._add_column("rejected_value_tombstones", "origin_class TEXT NOT NULL DEFAULT 'principal'")
             self._conn.execute("CREATE TABLE IF NOT EXISTS vault_meta (key TEXT PRIMARY KEY, value BLOB NOT NULL)")
             if "tombstone_mac" not in tomb_cols:
                 # HMAC over the row under the vault's signing key (integrity format 3): a lookup hit and every
                 # open verify it, so a row edited or added behind the vault's back is detected.
-                self._conn.execute("ALTER TABLE rejected_value_tombstones ADD COLUMN tombstone_mac TEXT DEFAULT NULL")
+                self._add_column("rejected_value_tombstones", "tombstone_mac TEXT DEFAULT NULL")
 
             self._conn.execute(
                 """
@@ -1500,17 +1572,17 @@ class SQLiteMemoryVault(
                 ),
             )
             if "format" not in journal_cols:
-                self._conn.execute("ALTER TABLE audit_journal ADD COLUMN format INTEGER NOT NULL DEFAULT 2")
+                self._add_column("audit_journal", "format INTEGER NOT NULL DEFAULT 2")
             if "commitment_salt" not in journal_cols:
-                self._conn.execute("ALTER TABLE audit_journal ADD COLUMN commitment_salt TEXT")
+                self._add_column("audit_journal", "commitment_salt TEXT")
             if "locator_commitment" not in journal_cols:
-                self._conn.execute("ALTER TABLE audit_journal ADD COLUMN locator_commitment TEXT")
+                self._add_column("audit_journal", "locator_commitment TEXT")
             if "value_commitment" not in journal_cols:
-                self._conn.execute("ALTER TABLE audit_journal ADD COLUMN value_commitment TEXT")
+                self._add_column("audit_journal", "value_commitment TEXT")
             if "meta_commitment" not in journal_cols:
-                self._conn.execute("ALTER TABLE audit_journal ADD COLUMN meta_commitment TEXT")
+                self._add_column("audit_journal", "meta_commitment TEXT")
             if "redacted" not in journal_cols:
-                self._conn.execute("ALTER TABLE audit_journal ADD COLUMN redacted INTEGER NOT NULL DEFAULT 0")
+                self._add_column("audit_journal", "redacted INTEGER NOT NULL DEFAULT 0")
             # Signed redaction records for legacy (format 1-3) journal rows whose clear-text fields
             # were hashed directly into event_hash before format 4 salted commitments existed.
             self._conn.execute(
@@ -1606,6 +1678,16 @@ class SQLiteMemoryVault(
     @staticmethod
     def _set_meta(cursor: Any, key: str, value: Any) -> None:
         cursor.execute("INSERT OR REPLACE INTO vault_meta (key, value) VALUES (?, ?)", (key, value))
+        # One row per key is what makes the statement above a replacement. On a table that lost its
+        # PRIMARY KEY it adds a row instead, and readers keep taking the older one (the signed journal
+        # high-water mark stopped moving that way). The open refuses such a table in a keyed vault;
+        # this catches one changed while the vault is open, and rolls the write back.
+        held = cursor.execute("SELECT count(*) FROM vault_meta WHERE key = ?", (key,)).fetchone()[0]
+        if held != 1:
+            raise VaultIntegrityError(
+                f"vault_meta holds {held} rows for {key!r} after writing it: the table lost its PRIMARY KEY. "
+                "Refusing to go on; restore the table."
+            )
 
     def _stored_quorum(self) -> Optional[int]:
         """The quorum ``vault_meta`` holds, or None when there is none (or it is not a positive integer).
