@@ -692,6 +692,26 @@ class TuiController:
         self.vault.scrub()
         self.status_message = "Vault scrubbed (WAL checkpoint + VACUUM + FTS rebuild)."
 
+    def error_status(self, exc: BaseException) -> str:
+        """The status line for an action that raised: ``Error: <the refusal>``.
+
+        The text of a refusal names keys and rules. Should one quote stored text of an item in the
+        current list, only the error type is shown: the status line stays on screen after the
+        operator moved away from an entry labelled confidential.
+        """
+        message = _error_text(exc)
+        try:
+            stored: List[str] = []
+            for item in self.current_items() if self.tab_index in (0, 1) else []:
+                if self.tab_index == 0:
+                    stored.append(str(item.get("content") or ""))
+                else:
+                    stored.extend(str((item.get(side) or {}).get("content") or "") for side in ("local", "peer", "base"))
+            quoted = any(len(text) >= 4 and text in message for text in stored)
+        except Exception:
+            quoted = True  # the list cannot be read, so the message cannot be checked
+        return f"Error: {type(exc).__name__}" if quoted else f"Error: {message}"
+
 
 # --- Prompts --------------------------------------------------------------------------------------
 
@@ -1010,7 +1030,7 @@ def run_tui(vault: Any, *, scope: Optional[str] = None) -> int:
             try:
                 _handle_key(stdscr, ctrl, ch)
             except Exception as exc:
-                ctrl.status_message = f"Error: {_error_text(exc)}"
+                ctrl.status_message = ctrl.error_status(exc)
 
     previous: Dict[int, Any] = {}
     for name in ("SIGTERM", "SIGHUP"):

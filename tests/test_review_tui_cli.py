@@ -245,8 +245,8 @@ def test_tui14_tui_on_a_missing_path_does_not_create_a_vault(tmp_path: Path) -> 
     VALID.``, which reads as "nothing to review". (Convention: module docstring.)"""
     missing = tmp_path / "typo-dir" / "vault.sqlite"
     result = _run_tui_on_pty(missing)
-    # The fix refuses the path (exit code 2, one line), so no screen is drawn. The review test
-    # expected the banner here because it left open whether the screen comes up without a vault.
+    # The fix refuses the path (exit code 2, one line) before anything is drawn. The review test
+    # asserted ``banner_seen is True`` here; a refused path shows no screen, so that is reversed.
     assert result["banner_seen"] is False
     assert result["rc"] == 2
     assert b"no vault at" in result["pty"] and b"Traceback" not in result["pty"]
