@@ -346,7 +346,9 @@ def test_control_r7_legacy_mac_key_set_differs_from_the_full_set_only_by_the_quo
     FIPS required and (R8) the vault's merge identity. The legacy set never covered any of them."""
     from kibisis.crypto import VAULT_META_BOUND_KEYS, VAULT_META_BOUND_KEYS_V1, VAULT_META_BOUND_OPTIONAL
     assert set(VAULT_META_BOUND_KEYS) - set(VAULT_META_BOUND_KEYS_V1) == {"verification_quorum"}
-    assert set(VAULT_META_BOUND_OPTIONAL) == {"quorum_dropped_from", "journal_high_water", "subkey_kdf", "vault_id"}
+    assert set(VAULT_META_BOUND_OPTIONAL) == {
+        "quorum_dropped_from", "journal_high_water", "subkey_kdf", "vault_id", "redaction_pubkey_pin",
+    }
     assert set(VAULT_META_BOUND_KEYS_V1) <= set(VAULT_META_BOUND_KEYS)
     assert not set(VAULT_META_BOUND_OPTIONAL) & set(VAULT_META_BOUND_KEYS_V1)
 

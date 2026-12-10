@@ -574,7 +574,9 @@ def test_pass_side_optional_bound_set_is_the_r7_keys_plus_vault_id(tmp_path, mod
     right (design 4.1: ``vault_id`` is covered by the ``vault_meta`` MAC; the behaviour is shown below and in
     ``test_pass_side_vault_id_delete_change_copy_and_add_are_refused_by_the_meta_mac``); the old assertion is stale."""
     assert set(VAULT_META_BOUND_KEYS) - set(VAULT_META_BOUND_KEYS_V1) == {"verification_quorum"}
-    assert set(VAULT_META_BOUND_OPTIONAL) == {"quorum_dropped_from", "journal_high_water", "subkey_kdf", "vault_id"}
+    assert set(VAULT_META_BOUND_OPTIONAL) == {
+        "quorum_dropped_from", "journal_high_water", "subkey_kdf", "vault_id", "redaction_pubkey_pin",
+    }
     assert set(VAULT_META_BOUND_KEYS_V1) <= set(VAULT_META_BOUND_KEYS)
     assert not set(VAULT_META_BOUND_OPTIONAL) & set(VAULT_META_BOUND_KEYS_V1)
     path, vid = _keyed(tmp_path)

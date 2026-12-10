@@ -1,12 +1,13 @@
-"""A follow-up the N2 repair leaves for the owner of ``_vault_merge.py``.
+"""A follow-up the N2 repair left for the owner of ``_vault_merge.py``, now made.
 
-The merge step that carries a spill purge to the other vault picks journal rows by name and digest
-and hands them to ``_redact_journal_rows_in_tx`` without leaving the protected actions out
-(``JOURNAL_PROTECTED_ACTIONS``). The redaction refuses such a row, so the whole merge is refused.
+The merge step that carries a spill purge to the other vault picked journal rows by name and digest
+and handed them to ``_redact_journal_rows_in_tx`` without leaving the protected actions out
+(``JOURNAL_PROTECTED_ACTIONS``). The redaction refuses such a row, so the whole merge was refused.
 Before the N2 repair the same merge blanked the tombstone event instead.
 
-The finding test states the correct behaviour and is marked xfail(strict) until the merge filters
-those rows as ``spill_purge`` does. The control passes today. Values are synthetic test strings.
+The merge now leaves those rows out as ``spill_purge`` does and counts them
+(``journal_protected_rows``). The finding test states that behaviour; the control shows the vault
+API still refuses the row when it is named directly. Values are synthetic test strings.
 """
 from __future__ import annotations
 
@@ -44,18 +45,19 @@ def _purged_on_a_tombstoned_on_b(tmp_path: Path) -> Tuple[SQLiteMemoryVault, SQL
     return va, vb
 
 
-def test_pass_control_the_merge_is_refused_whole_and_both_journals_still_verify(tmp_path: Path) -> None:
-    """Today: the protected ``tombstone`` event on B is named for redaction, the redaction refuses it,
-    and the merge stops with nothing redacted. No journal is damaged."""
+def test_pass_control_the_vault_api_still_refuses_to_redact_the_tombstone_event(tmp_path: Path) -> None:
+    """The second line of defence stays: naming the protected ``tombstone`` event directly is refused
+    and nothing is redacted. (Before the merge step left such rows out, this refusal stopped the
+    whole merge.)"""
     va, vb = _purged_on_a_tombstoned_on_b(tmp_path)
+    seq = vb._conn.execute("SELECT sequence FROM audit_journal WHERE action = 'tombstone'").fetchone()[0]
     with pytest.raises(ValueError, match="records a tombstone event, which is never redacted"):
-        merge_vaults(va, vb, author_id="op", origin="user")
+        vb.redact_journal_rows(incident_id="INC-CONTROL", author_id="op", sequences=[seq], origin="user")
     assert vb._conn.execute("SELECT count(*) FROM audit_journal WHERE redacted != 0").fetchone()[0] == 0
     assert va.verify_audit_chain() and vb.verify_audit_chain()
     va.close(), vb.close()
 
 
-@pytest.mark.xfail(strict=True, reason="N2-02 follow-up in _vault_merge.py: the spill step names protected rows")
 def test_finding_a_merge_that_carries_a_spill_purge_leaves_protected_rows_out(tmp_path: Path) -> None:
     """Correct: the merge completes, B's ordinary tombstone event stays clear, and the value stays
     refused on B after a reopen."""

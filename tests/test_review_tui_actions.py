@@ -564,7 +564,6 @@ def test_tui10_redacting_twice_from_the_top_row_keeps_the_chain_valid(tmp_path: 
         vault.close()
 
 
-@pytest.mark.xfail(strict=True, reason="TUI-10: vault.redact_journal_rows accepts the sequence of a journal_redaction event")
 def test_tui10_vault_api_does_not_break_the_chain_when_asked_to_redact_a_redaction_event(tmp_path: Path) -> None:
     """Finding TUI-10, root cause below the TUI: the same call through the vault API. (Convention:
     module docstring.)"""

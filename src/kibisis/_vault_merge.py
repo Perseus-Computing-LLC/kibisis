@@ -192,7 +192,13 @@ class MergeMixin:
     """Symmetric 3-way merge and conflict resolution methods mixed into SQLiteMemoryVault."""
 
     def _peek_vault_id(self: Any) -> Optional[str]:
-        """The stored ``vault_id``, or None when none has been assigned (reads only)."""
+        """The stored ``vault_id``, or None when none has been assigned (reads only).
+
+        While the meta MAC verifies only over the legacy key set the stored id is not covered by it
+        (a read-only open cannot re-sign), so it is reported as not assigned: a file writer could
+        otherwise name the vault as any peer's."""
+        if getattr(self, "_meta_mac_legacy", False):
+            return None
         existing = self._meta("vault_id")
         return str(existing) if existing else None
 
@@ -200,7 +206,8 @@ class MergeMixin:
     def vault_id(self: Any) -> str:
         """Stable UUIDv4 identifying this vault file across disconnected merges.
 
-        Assigned (and bound by the ``vault_meta`` MAC) the first time it is read on a writable vault.
+        A keyed vault is given one (bound by the ``vault_meta`` MAC) at its first writable open; a
+        vault opened without a passphrase gets it the first time this is read on a writable handle.
         A read-only open of a vault that has none reports ``'unassigned'``: an id made up for the
         call would differ on every read and could never match a baseline."""
         existing = self._peek_vault_id()
@@ -1096,7 +1103,10 @@ class MergeMixin:
 
         # --- Step 2: a propagated spill purge redacts the journal rows that name what it removed ----
         redacted_seqs: List[int] = []
+        journal_protected_rows = 0
         if spill_stored_exact or spill_purged_locators:
+            from ._vault_audit import JOURNAL_PROTECTED_ACTIONS
+
             to_redact: List[int] = []
             for cr in cursor.execute(
                 "SELECT sequence, action, scope, category, key, value_sha256 "
@@ -1104,10 +1114,16 @@ class MergeMixin:
             ).fetchall():
                 if cr["action"] == "tombstone" and cr["category"] == SPILL_CATEGORY:
                     continue
-                if (cr["scope"], cr["category"], cr["key"]) in spill_purged_locators or (
+                if not ((cr["scope"], cr["category"], cr["key"]) in spill_purged_locators or (
                     cr["value_sha256"] in spill_stored_exact
-                ):
-                    to_redact.append(int(cr["sequence"]))
+                )):
+                    continue
+                if cr["action"] in JOURNAL_PROTECTED_ACTIONS:
+                    # A later check reads this event back (an ordinary tombstone, an earlier
+                    # redaction, a merge). As in ``spill_purge`` it stays clear and is counted.
+                    journal_protected_rows += 1
+                    continue
+                to_redact.append(int(cr["sequence"]))
             if to_redact:
                 red_res = self._redact_journal_rows_in_tx(
                     cursor,
@@ -1355,6 +1371,7 @@ class MergeMixin:
                 "conflict_ids": conflict_ids,
                 "conflict_records_lost": conflict_records_lost,
                 "conflict_records_unjournaled": conflict_records_unjournaled,
+                "journal_protected_rows": journal_protected_rows,
             },
         )
         if needs_scrub or merge_records_purged:
@@ -1380,6 +1397,7 @@ class MergeMixin:
             "conflict_records_lost": conflict_records_lost,
             "conflict_records_unjournaled": conflict_records_unjournaled,
             "redacted_journal_sequences": redacted_seqs,
+            "journal_protected_rows": journal_protected_rows,
             "baseline_id": baseline_id,
             "_needs_scrub": bool(needs_scrub or merge_records_purged),
         }

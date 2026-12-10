@@ -1149,12 +1149,16 @@ class AuditJournalMixin:
         """Principal-only redaction of sensitive audit_journal rows without breaking the hash chain.
 
         Raises ``ValueError`` and changes nothing when a named row records one of
-        :data:`JOURNAL_PROTECTED_ACTIONS`, when a named row no longer matches its hash, or when the
-        vault pins a redaction signing key and an older-format row is named without that key.
+        :data:`JOURNAL_PROTECTED_ACTIONS`, when a named row no longer matches its hash, when the
+        vault pins a redaction signing key and an older-format row is named without that key, or
+        when ``incident_id`` is not a short identifier (it is written to the journal in clear).
         """
         requester = self._requester_class(origin)
         if requester != "principal":
             raise PermissionError(f"a {origin} request cannot redact the audit journal; a person runs it")
+        from ._vault_spill import validate_incident_id
+
+        validate_incident_id(incident_id)
         with self._op_lock:
             with self._write_tx() as cursor:
                 result = self._redact_journal_rows_in_tx(

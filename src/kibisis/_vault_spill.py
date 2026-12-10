@@ -52,6 +52,17 @@ ARGUS_EVENT_TYPE = "kibisis.spill_purge"
 _INCIDENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _AUTHOR_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}$")
 _WORD_RE = re.compile(r"\w{4,}", re.UNICODE)
+
+
+def validate_incident_id(incident_id: Any) -> str:
+    """Return ``incident_id`` when it is 1 to 64 letters, digits, '.', '_' or '-' starting with a
+    letter or digit; raise ``ValueError`` otherwise. The id is written to the journal in clear and
+    is never redacted, so free text (which could hold the value being removed) is not taken."""
+    if not isinstance(incident_id, str) or not _INCIDENT_RE.fullmatch(incident_id):
+        raise ValueError("incident_id must be 1 to 64 letters, digits, '.', '_' or '-', starting with a letter or digit")
+    return incident_id
+
+
 _INDEX_TABLE_PREFIXES = ("entities_fts", "entities_search", "entities_terms")
 _MAX_DISTINCTIVE_WORDS = 200
 
@@ -593,9 +604,9 @@ class SpillPurgeMixin:
         requester = self._requester_class(origin)
         if requester != "principal":
             raise PermissionError(f"a {origin} request cannot run a spill purge; a person runs it")
-        if not isinstance(incident_id, str) or not _INCIDENT_RE.match(incident_id):
+        if not isinstance(incident_id, str) or not _INCIDENT_RE.fullmatch(incident_id):
             raise ValueError("incident_id must be 1 to 64 characters of letters, digits, '.', '_' or '-'")
-        if not isinstance(author_id, str) or not _AUTHOR_RE.match(author_id):
+        if not isinstance(author_id, str) or not _AUTHOR_RE.fullmatch(author_id):
             raise ValueError("author_id must be 1 to 128 characters of letters, digits, '.', '_', ':', '@' or '-'")
         entries = [(str(c), str(k), str(s)) for c, k, s in entries]
         values = [v for v in values if isinstance(v, str) and v]
