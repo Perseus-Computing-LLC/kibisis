@@ -64,15 +64,21 @@ def validate_incident_id(incident_id: Any) -> str:
 
 
 def refuse_ids_that_hold_a_value(
-    incident_id: str, author_id: str, values: Iterable[str], pattern: Optional[str]
+    incident_id: str, author_id: str, values: Iterable[str], pattern: Optional[str] = None
 ) -> None:
     """Raise ``ValueError`` when the incident id or the author id would carry a purged value.
 
     Both ids are written in clear into rows the purge itself adds (the tombstone, the
     ``journal_redaction`` event, the ``spill_purge`` event) and into the evidence record, and the
-    first two kinds of row are never redacted. An id that contains a value to be purged, or that the
-    purge pattern matches, would therefore put the value back where no later command removes it. The
-    comparison is case-folded. The refusal names which id, never the value or the pattern."""
+    first two kinds of row are never redacted. An id that contains a value to be purged would
+    therefore put the value back where no later command removes it. ``values`` are the values the
+    purge located: the ones given, the content of the named entries and the strings its pattern
+    found. With ``pattern``, an id the pattern matches is refused as well. The comparison is
+    case-folded. The refusal names which id, never the value or the pattern.
+
+    The ``spill-purge`` command passes the pattern. ``spill_purge`` itself does not: it compares the
+    ids with the located values only, so a purge whose incident id holds the word its pattern looks
+    for is carried out when it is called through the vault API."""
     needle = pattern.casefold() if isinstance(pattern, str) and pattern else None
     folded_values = [v.casefold() for v in values if isinstance(v, str) and v]
     for label, option, ident in (
@@ -682,7 +688,7 @@ class SpillPurgeMixin:
             reader = self._conn.cursor()
             try:
                 refuse_ids_that_hold_a_value(
-                    incident_id, author_id, self._spill_locate(reader, entries, values, pattern)[0], pattern
+                    incident_id, author_id, self._spill_locate(reader, entries, values, pattern)[0]
                 )
             finally:
                 reader.close()
@@ -696,7 +702,7 @@ class SpillPurgeMixin:
             with self._write_tx() as cursor:
                 located, not_found = self._spill_locate(cursor, entries, values, pattern)
                 # Asked again under the write lock, before the first write: a refusal here rolls back.
-                refuse_ids_that_hold_a_value(incident_id, author_id, located, pattern)
+                refuse_ids_that_hold_a_value(incident_id, author_id, located)
                 for number, value in enumerate(located, 1):
                     val_hash, can_hash = self._digests(value)
                     for copy in self._value_copies(cursor, "*", val_hash, can_hash):

@@ -511,8 +511,9 @@ def _spill_purge(args: argparse.Namespace) -> int:
             values.append(getpass.getpass(f"value {number + 1} of {args.value} (not shown, not stored): "))
         pattern = getpass.getpass("pattern (not shown, not stored): ") if args.pattern else None
         author = re.sub(r"[^A-Za-z0-9._:@-]", "_", account_identity())[:128] or "operator"
-        # The typed values against the two ids, before the question. The purge asks again with the
-        # values it locates in the vault (the content of named entries, what the pattern matches).
+        # The typed values and the pattern against the two ids, before the question. The purge asks
+        # again with the values it locates in the vault (the content of named entries, what the
+        # pattern finds); it does not compare the pattern itself with the ids, the command does.
         refuse_ids_that_hold_a_value(args.incident, author, values, pattern)
         print(f"vault {vault.db_path}  incident {args.incident}", file=sys.stderr)
         print(

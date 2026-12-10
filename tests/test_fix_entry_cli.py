@@ -387,9 +387,12 @@ def test_merge_short_forms_of_the_passphrase_options_print_no_passphrase(tmp_pat
 
 
 def test_refuse_ids_that_hold_a_value_compares_case_folded_and_names_no_value():
-    """D6. The rule itself: an id that contains a value (case-folded), or that the pattern matches, is
-    refused with a ``ValueError`` whose text holds neither; other ids pass."""
+    """D6. The rule itself: an id that contains a value (case-folded), or that the pattern matches
+    when a pattern is passed, is refused with a ``ValueError`` whose text holds neither; other ids
+    pass."""
     refuse_ids_that_hold_a_value("INC-7", "op", [SECRET], None)
+    refuse_ids_that_hold_a_value("INC-7", "op", [SECRET])
+    refuse_ids_that_hold_a_value("INC-80412-x", "op", [])  # no pattern passed: only the values count
     refuse_ids_that_hold_a_value("INC-7", "op", [], "marker-xyz")
     refuse_ids_that_hold_a_value("INC-7", "op", ["", SECRET], None)  # an empty value matches nothing
     cases = [
@@ -410,9 +413,9 @@ def test_refuse_ids_that_hold_a_value_compares_case_folded_and_names_no_value():
 @pytest.mark.parametrize("how", ["value", "entry", "pattern", "author"])
 def test_spill_purge_method_refuses_an_id_that_holds_the_value_and_changes_nothing(how, tmp_path, env):
     """D6, at the vault API: the refusal comes before the write transaction whether the value is
-    typed, is the content of a named entry, or is what the pattern matches; and for the author id
-    as for the incident id. The journal, the entries and the files beside the vault are as before
-    and no evidence file is written."""
+    typed, is the content of a named entry, or is a string the pattern locates in the vault; and
+    for the author id as for the incident id. The journal, the entries and the files beside the
+    vault are as before and no evidence file is written."""
     db, ev = tmp_path / "a.sqlite", tmp_path / "ev.json"
     _make(db)
     before = _state(db)
@@ -424,7 +427,7 @@ def test_spill_purge_method_refuses_an_id_that_holds_the_value_and_changes_nothi
         elif how == "entry":
             kwargs["entries"] = [("note", "k1-spill", "default")]
         elif how == "pattern":
-            kwargs.update(pattern="80412", incident_id="INC-80412")
+            kwargs["pattern"] = "80412"  # locates the entry whose content is SECRET
         else:
             kwargs.update(values=[SECRET], incident_id="INC-7", author_id="op:" + SECRET)
         with pytest.raises(ValueError) as refused:
@@ -449,6 +452,22 @@ def test_spill_purge_command_refuses_before_the_question_and_writes_no_evidence(
     assert run.err.strip().startswith("refused:") and "incident id" in run.err
     assert not [q for q in run.questions if "incident id" in q]
     assert SECRET not in run.out and SECRET not in run.err
+    assert _state(db) == before and not ev.exists()
+
+
+def test_spill_purge_command_refuses_an_incident_id_the_typed_pattern_matches(tmp_path, monkeypatch, capsys, env):
+    """D6, at the command: an incident id the typed pattern matches is refused with exit 2 before
+    "Type the incident id"; the pattern is not printed and nothing is written. (The command makes
+    this comparison; ``spill_purge`` called directly compares the ids with the located values.)"""
+    db, ev = tmp_path / "a.sqlite", tmp_path / "ev.json"
+    _make(db)
+    before = _state(db)
+    run = _cli(monkeypatch, capsys, ["spill-purge", "--db", db, "--incident", "INC-QZX7731-2", "--pattern", "--evidence", ev],
+               inputs=["INC-QZX7731-2"], secrets=["qzx7731"])
+    assert run.rc == 2, (run.rc, run.err)
+    assert run.err.strip().startswith("refused:") and "incident id matches the pattern" in run.err
+    assert not [q for q in run.questions if "incident id" in q]
+    assert "qzx7731" not in (run.out + run.err).lower()
     assert _state(db) == before and not ev.exists()
 
 
