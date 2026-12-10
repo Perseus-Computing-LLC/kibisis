@@ -2,7 +2,7 @@
 
 Run with an interpreter that has kibisis==0.1.0a21 and kibisis-native==0.1.0a21 installed:
 
-    python tests/fixtures/make_a21_vault.py tests/fixtures/vault-0.1.0a21-fallback.sqlite
+    python tests/fixtures/make_a21_vault.py tests/fixtures/releases/vault-0.1.0a21-fallback.sqlite
 
 0.1.0a21 is the last release before journal format 4, the ``audit_journal.redacted`` column, the
 ``vault_id`` record and the merge tables. sqlite3 stands in for sqlcipher3, as when that driver fails

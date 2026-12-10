@@ -20,7 +20,9 @@ import pytest
 import kibisis.vault as vault_module
 from kibisis import SQLiteMemoryVault, TombstonedValueError
 
-FIXTURE = Path(__file__).parent / "fixtures" / "vault-0.1.0a21-fallback.sqlite"
+# Kept in its own folder: tests/test_review7_final.py runs a lifecycle test over every vault file directly
+# under tests/fixtures/, and those are files from before the integrity upgrade under another passphrase.
+FIXTURE = Path(__file__).parent / "fixtures" / "releases" / "vault-0.1.0a21-fallback.sqlite"
 FIXTURE_PASS = "a21 fixture passphrase (test only)"  # see tests/fixtures/make_a21_vault.py
 TOMBSTONED = "9031-fixture"
 
