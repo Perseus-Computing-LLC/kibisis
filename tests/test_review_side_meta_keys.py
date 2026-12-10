@@ -59,8 +59,11 @@ def mode(request, monkeypatch):
         monkeypatch.setenv("KIBISIS_ALLOW_PLAINTEXT", "1")
     else:
         pytest.importorskip("sqlcipher3")
-    logging.getLogger("kibisis").setLevel(logging.ERROR)
-    return request.param
+    logger = logging.getLogger("kibisis")
+    level = logger.level
+    logger.setLevel(logging.ERROR)
+    yield request.param
+    logger.setLevel(level)  # left at ERROR, later tests that read the library's warnings saw none
 
 
 def _raw(path, mode):

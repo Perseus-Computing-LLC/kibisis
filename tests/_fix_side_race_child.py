@@ -3,7 +3,10 @@
 Opens one vault file per round, starting each round when the parent creates the round's ``go`` file, so
 that all the children open the same file at the same moment. Writes one small JSON file per round.
 
-    python _fix_side_race_child.py <work dir> <child index> <plain|cipher> <rounds>
+    python _fix_side_race_child.py <work dir> <child index> <plain|cipher|legacy> <rounds>
+
+``legacy``: the file of each round is a copy of the 0.1.0a5 fixture (made by the parent), opened without
+SQLCipher with the fixture's passphrase, so every opener has the schema and the integrity records to migrate.
 """
 from __future__ import annotations
 
@@ -22,7 +25,11 @@ def main(work: str, index: int, mode: str, rounds: int) -> None:
     from kibisis import SQLiteMemoryVault
 
     logging.getLogger("kibisis").setLevel(logging.ERROR)
-    if mode == "plain":  # the suite's plain_file fixture: no SQLCipher driver
+    passphrase = PASS
+    if mode == "legacy":
+        sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "fixtures"))
+        from make_legacy_vault import PASSPHRASE as passphrase  # the fixture's throwaway test string
+    if mode in ("plain", "legacy"):  # the suite's plain_file fixture: no SQLCipher driver
         vault_module.sqlcipher3 = sqlite3
         vault_module._sqlcipher_available = lambda: False
         os.environ["KIBISIS_ALLOW_PLAINTEXT"] = "1"
@@ -36,7 +43,7 @@ def main(work: str, index: int, mode: str, rounds: int) -> None:
             time.sleep(0.0005)
         started = time.monotonic()
         try:
-            vault = SQLiteMemoryVault(os.path.join(work, f"v-{number}.sqlite"), passphrase=PASS, auto_gate=False)
+            vault = SQLiteMemoryVault(os.path.join(work, f"v-{number}.sqlite"), passphrase=passphrase, auto_gate=False)
             vault.close()
             outcome = "ok"
         except BaseException as error:  # reported to the parent, which decides
