@@ -424,7 +424,6 @@ def test_side08_peer_rolled_back_below_the_recorded_cursor_must_be_refused(tmp_p
 # ---------------------------------------------------------------------------------------------------------
 
 @pytest.mark.parametrize("edit", ["status_resolved", "row_deleted"])
-@pytest.mark.xfail(strict=True, reason="SIDE-09: an open conflict removed or marked resolved by a writer to the file disappears without any report")
 def test_side09_removed_open_conflict_is_reported(tmp_path, mode, edit):
     """SIDE-09 (convention above). ``merge_conflicts`` rows carry no MAC; ``status`` is a plain column. The signed
     ``vault_merge`` event lists the conflict ids it opened and no ``merge_conflict_resolved`` event exists for

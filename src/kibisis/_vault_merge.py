@@ -318,12 +318,105 @@ class MergeMixin:
             self._owe_scrub(cursor)
         return dropped
 
-    @staticmethod
+    def _journal_conflict_closed(
+        self: Any, cursor: Any, conflict_id: str, status: str, author_id: Optional[str]
+    ) -> None:
+        """Journal that a conflict left the open set. The event names the conflict only (no entry
+        name, no note), so it never has to be redacted and ``_journaled_open_conflicts`` can rely
+        on it."""
+        self._record_audit_event(
+            cursor=cursor,
+            action="merge_conflict_closed",
+            category="_merge",
+            key=conflict_id,
+            scope="*",
+            value_sha256="",
+            author_id=author_id,
+            metadata={"conflict_id": conflict_id, "status": status},
+        )
+
+    def _journaled_open_conflicts(self: Any, cursor: Any) -> Dict[str, str]:
+        """The open conflicts as the journal records them: ``{conflict_id: peer_vault_id}``.
+
+        ``merge_conflicts`` rows carry no MAC and ``status`` is a plain column, so the table alone
+        cannot say which conflicts are open: a writer to the file could delete a row, mark it
+        resolved, or put a resolved one back. The journal can: every ``vault_merge`` event lists the
+        conflicts that merge left open, and every way out of the open set writes a
+        ``merge_conflict_closed`` event. The rows read here are not verified one by one; a forged or
+        removed journal row is what ``verify_audit_chain`` reports."""
+        opened: Dict[str, str] = {}
+        rows = cursor.execute(
+            "SELECT sequence, action, key, metadata_json, COALESCE(redacted, 0) AS redacted FROM audit_journal "
+            "WHERE (category = '_merge' AND action IN ('vault_merge', 'merge_conflict_closed')) "
+            "OR action = 'merge_conflict_resolved' ORDER BY sequence ASC"
+        ).fetchall()
+        for r in rows:
+            action = r["action"]
+            try:
+                meta = json.loads(r["metadata_json"] or "{}")
+            except ValueError:
+                meta = None
+            if action == "merge_conflict_resolved":
+                # Carries the entry's name, so a purge may redact it; the closed event written with
+                # it is the record relied on. Read when present for conflicts resolved before the
+                # closed event existed.
+                if isinstance(meta, dict) and not r["redacted"]:
+                    opened.pop(str(meta.get("conflict_id")), None)
+                continue
+            if r["redacted"] or not isinstance(meta, dict):
+                # The flag is a plain column: it is never a reason to skip an event.
+                raise VaultIntegrityError(
+                    f"{self.db_path}: journal row {r['sequence']} ({action}) is marked redacted or is not "
+                    "readable; the set of open merge conflicts cannot be established"
+                )
+            if action == "vault_merge":
+                ids = meta.get("conflict_ids") or []
+                if not isinstance(ids, list):
+                    raise VaultIntegrityError(
+                        f"{self.db_path}: journal row {r['sequence']} (vault_merge) has the wrong shape"
+                    )
+                for cid in ids:
+                    opened[str(cid)] = str(r["key"])
+            else:
+                opened.pop(str(r["key"]), None)
+        return opened
+
+    def _check_open_conflicts(self: Any, cursor: Any) -> None:
+        """Raise :class:`VaultIntegrityError` when the open rows of ``merge_conflicts`` are not the
+        open conflicts the journal records (see ``_journaled_open_conflicts``)."""
+        expected = self._journaled_open_conflicts(cursor)
+        actual = {
+            str(r["conflict_id"])
+            for r in cursor.execute("SELECT conflict_id FROM merge_conflicts WHERE status = 'open'").fetchall()
+        }
+        missing = sorted(set(expected) - actual)
+        extra = sorted(actual - set(expected))
+        if not missing and not extra:
+            return
+        peers = sorted({expected[cid] for cid in missing})
+        parts = []
+        if missing:
+            parts.append(
+                f"{len(missing)} conflict(s) the journal records as open are missing or marked closed "
+                f"({', '.join(missing[:5])}; peer vault(s) {', '.join(peers)})"
+            )
+        if extra:
+            parts.append(f"{len(extra)} open conflict(s) were not opened by a journaled merge ({', '.join(extra[:5])})")
+        raise VaultIntegrityError(
+            f"{self.db_path}: merge_conflicts does not match the journal: {'; '.join(parts)}. The table was "
+            "changed outside kibisis. A new merge with the peer vault finds its conflicts again and records "
+            "what was lost."
+        )
+
     def _close_conflict(
-        cursor: Any, conflict_id: str, status: str, author_id: Optional[str], note: str, now: float
+        self: Any, cursor: Any, conflict_id: str, status: str, author_id: Optional[str], note: str, now: float
     ) -> None:
         """Close a conflict and clear its snapshots: a closed conflict keeps no entry text, so a
-        status edited back to ``open`` has nothing to apply."""
+        status edited back to ``open`` has nothing to apply. A conflict that was open is journaled
+        as closed."""
+        was = cursor.execute("SELECT status FROM merge_conflicts WHERE conflict_id = ?", (conflict_id,)).fetchone()
+        if was is not None and was["status"] == "open":
+            self._journal_conflict_closed(cursor, conflict_id, status, author_id)
         cursor.execute(
             """
             UPDATE merge_conflicts
@@ -661,7 +754,14 @@ class MergeMixin:
             (peer_vault_id,),
         ).fetchone()
         journaled: Optional[Dict[str, Any]] = None
-        if last_event is not None and last_event["action"] == "vault_merge" and not last_event["redacted"]:
+        if last_event is not None and last_event["action"] == "vault_merge":
+            if last_event["redacted"]:
+                # The flag is a plain column and merge events are never redacted: skipping the event
+                # because of it would let a writer to the file switch this check off.
+                raise VaultIntegrityError(
+                    f"{self.db_path}: the journal's last merge event for vault {peer_vault_id} is marked "
+                    "redacted; the merge cursor cannot be checked"
+                )
             try:
                 journaled = json.loads(last_event["metadata_json"] or "{}")
             except ValueError:
@@ -1117,6 +1217,30 @@ class MergeMixin:
                 hold(loc, kind, ent_a, ent_b, ent_base)
 
         # --- Step 4: conflicts, baseline, cursor, journal --------------------------------------------
+        # Bring this peer's open rows back in line with the journal first (see
+        # ``_journaled_open_conflicts``). A journaled open conflict whose row is gone or marked
+        # closed is journaled as lost: this merge finds the conflict again if it still exists. An
+        # open row no journaled merge opened (a resolved conflict put back, an inserted row) is
+        # closed, never kept: its snapshots are not something this vault decided to hold.
+        journaled_open = self._journaled_open_conflicts(cursor)
+        open_rows = {
+            str(r["conflict_id"])
+            for r in cursor.execute(
+                "SELECT conflict_id FROM merge_conflicts WHERE peer_vault_id = ? AND status = 'open'",
+                (peer_vault_id,),
+            ).fetchall()
+        }
+        conflict_records_lost = 0
+        for cid, pid in sorted(journaled_open.items()):
+            if pid == peer_vault_id and cid not in open_rows:
+                self._journal_conflict_closed(cursor, cid, "lost", author_id)
+                conflict_records_lost += 1
+        conflict_records_unjournaled = 0
+        for cid in sorted(open_rows - set(journaled_open)):
+            self._close_conflict(cursor, cid, "purged", author_id, "closed: not opened by a journaled merge", now)
+            conflict_records_unjournaled += 1
+            needs_scrub = True
+
         conflict_ids: List[str] = []
         still_open: Set[Tuple[str, str, str]] = set()
         for cf in new_conflicts:
@@ -1149,6 +1273,7 @@ class MergeMixin:
                         (peer_head_seq, peer_head_hash, old_id),
                     )
                 else:
+                    self._journal_conflict_closed(cursor, old_id, "replaced", author_id)
                     cursor.execute("DELETE FROM merge_conflicts WHERE conflict_id = ?", (old_id,))
             if kept_id is not None:
                 conflict_ids.append(kept_id)
@@ -1231,6 +1356,8 @@ class MergeMixin:
                 "peer_entities_refused": peer_entities_refused,
                 "applied_count": applied,
                 "conflict_ids": conflict_ids,
+                "conflict_records_lost": conflict_records_lost,
+                "conflict_records_unjournaled": conflict_records_unjournaled,
             },
         )
         if needs_scrub or merge_records_purged:
@@ -1253,6 +1380,8 @@ class MergeMixin:
             "merge_records_purged": merge_records_purged,
             "conflicts_opened": len(new_conflicts),
             "conflict_ids": conflict_ids,
+            "conflict_records_lost": conflict_records_lost,
+            "conflict_records_unjournaled": conflict_records_unjournaled,
             "redacted_journal_sequences": redacted_seqs,
             "baseline_id": baseline_id,
             "_needs_scrub": bool(needs_scrub or merge_records_purged),
@@ -1434,7 +1563,10 @@ class MergeMixin:
         """List merge conflicts (decrypting local/peer/base snapshots for operator review).
 
         A closed conflict (resolved, purged or superseded) keeps no snapshots. A record that does not
-        open under this vault's key raises :class:`VaultIntegrityError`."""
+        open under this vault's key raises :class:`VaultIntegrityError`, and so does a table whose
+        open rows are not the open conflicts the journal records (a row deleted, marked closed or
+        put back by a writer to the file)."""
+        self._check_open_conflicts(self._conn)
         clauses = []
         params: List[Any] = []
         if status is not None:
@@ -1512,6 +1644,13 @@ class MergeMixin:
                 raise ValueError(f"merge conflict not found: {conflict_id}")
             if row["status"] != "open":
                 raise ValueError(f"merge conflict {conflict_id} is already {row['status']}")
+            if conflict_id not in self._journaled_open_conflicts(cursor):
+                # A resolved conflict put back into the table (its old sealed snapshots still open
+                # under the key) must not be decided a second time.
+                raise VaultIntegrityError(
+                    f"{self.db_path}: merge conflict {conflict_id} is not an open conflict in the journal: "
+                    "the conflict table was changed outside kibisis"
+                )
 
             local_snap = self._open_merge_blob(f"conflict:{conflict_id}:local", row["local_envelope_json"])
             peer_snap = self._open_merge_blob(f"conflict:{conflict_id}:peer", row["peer_envelope_json"])
