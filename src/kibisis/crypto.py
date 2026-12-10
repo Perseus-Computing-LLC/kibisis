@@ -327,7 +327,10 @@ VAULT_META_BOUND_KEYS = VAULT_META_BOUND_KEYS_V1 + ("verification_quorum",)
 #: open or append); one with it cannot lose or lower it without the signing key.
 #: ``subkey_kdf`` names how the vault's integrity keys come from the passphrase; only a vault created
 #: with FIPS required has it (see :mod:`kibisis.fips`).
-VAULT_META_BOUND_OPTIONAL = ("quorum_dropped_from", "journal_high_water", "subkey_kdf", "vault_id")
+#: ``redaction_pubkey_pin`` is the public key of the first co-signed journal redaction record; while
+#: it is present every such record must carry that key's signature (``_vault_audit``).
+VAULT_META_BOUND_OPTIONAL = ("quorum_dropped_from", "journal_high_water", "subkey_kdf", "vault_id",
+                             "redaction_pubkey_pin")
 
 
 def vault_meta_mac(signing_key: bytes, fields: Dict[str, Any], keys: Tuple[str, ...] = VAULT_META_BOUND_KEYS) -> str:
