@@ -358,7 +358,7 @@ class TuiController:
     def recent_audit_rows(self, limit: int = 50) -> List[Dict[str, Any]]:
         rows = self.vault._conn.execute(
             "SELECT sequence, timestamp, action, scope, category, key, author_id, format, event_hash, "
-            "COALESCE(redacted, 0) AS redacted FROM audit_journal ORDER BY sequence DESC LIMIT ?",
+            f"{self.vault._journal_redacted_sql()} AS redacted FROM audit_journal ORDER BY sequence DESC LIMIT ?",
             (limit,),
         ).fetchall()
         return [dict(r) for r in rows]
@@ -371,7 +371,9 @@ class TuiController:
         ).fetchone()[0]
         tomb_count = v._conn.execute("SELECT COUNT(*) FROM rejected_value_tombstones").fetchone()[0]
         conf_count = len(self.open_conflicts())
-        peer_count = v._conn.execute("SELECT COUNT(*) FROM merge_peers").fetchone()[0]
+        peer_count = (
+            v._conn.execute("SELECT COUNT(*) FROM merge_peers").fetchone()[0] if v._merge_tables_present() else 0
+        )
         fmt_floor = v._meta("journal_format_floor")
         return [
             f"Vault path:           {v.db_path}",

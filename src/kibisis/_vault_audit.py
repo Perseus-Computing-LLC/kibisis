@@ -352,6 +352,10 @@ def _pinned_public_pem(pin: str) -> Optional[bytes]:
         return None
 
 
+# The audit_journal columns journal format 4 added (see ``_journal_format4_columns``).
+_JOURNAL_FORMAT4_COLUMNS = ("commitment_salt", "locator_commitment", "value_commitment", "meta_commitment", "redacted")
+
+
 def _pin_identity(pin: str) -> str:
     """Scheme and fingerprint of a pin: what two pins of the same key have in common."""
     return ":".join(str(pin).split(":")[:2])
@@ -955,6 +959,30 @@ class AuditJournalMixin:
                 f"mark {high_water}: rows were removed; refusing to append"
             )
 
+    def _journal_format4_columns(self: Any) -> str:
+        """The columns journal format 4 added, as a SELECT list for ``audit_journal``.
+
+        A writable open adds them. A read-only open of a file written before them cannot, so a
+        column the file lacks is read as NULL (``redacted`` as 0). Every row of such a file is
+        format 3 or older and uses none of them; a format 4 row read this way has no commitments
+        and does not verify."""
+        if not getattr(self, "read_only", False):
+            return ", ".join(_JOURNAL_FORMAT4_COLUMNS)
+        present = {c[1] for c in self._conn.execute("PRAGMA table_info(audit_journal)").fetchall()}
+        return ", ".join(
+            name if name in present else f"{'0' if name == 'redacted' else 'NULL'} AS {name}"
+            for name in _JOURNAL_FORMAT4_COLUMNS
+        )
+
+    def _journal_redacted_sql(self: Any) -> str:
+        """``COALESCE(redacted, 0)`` for a query on ``audit_journal``, or ``0`` on a read-only open
+        of a file written before the column (see ``_journal_format4_columns``)."""
+        if getattr(self, "read_only", False):
+            present = {c[1] for c in self._conn.execute("PRAGMA table_info(audit_journal)").fetchall()}
+            if "redacted" not in present:
+                return "0"
+        return "COALESCE(redacted, 0)"
+
     def list_audit_events(
         self,
         scope: Optional[str] = None,
@@ -967,7 +995,7 @@ class AuditJournalMixin:
         query_sql = (
             "SELECT sequence, timestamp, action, category, key, scope, value_sha256, "
             "prev_hash, event_hash, author_id, metadata_json, format, "
-            "commitment_salt, locator_commitment, value_commitment, meta_commitment, redacted "
+            f"{self._journal_format4_columns()} "
             "FROM audit_journal WHERE 1=1"
         )
         params: List[Any] = []
@@ -1188,27 +1216,28 @@ class AuditJournalMixin:
                 started_tx = True
             try:
                 redactions: Dict[int, Dict[str, Any]] = {}
-                try:
+                # A file written before the redactable journal has no such table (a read-only open
+                # does not add it): no row of it has a redaction record.
+                if self._table_exists("audit_redactions"):
                     red_rows = self._conn.execute(
                         "SELECT sequence, original_format, original_event_hash, incident_id, author_id, "
                         "redacted_at, hmac_mac, sig_scheme, signature FROM audit_redactions"
                     ).fetchall()
                     for rr in red_rows:
                         redactions[int(rr["sequence"])] = dict(rr)
-                except sqlite3.OperationalError:
-                    redactions = {}
 
                 verifier = self._chain_verifier(
                     redactions=redactions,
                     redaction_pubkey=redaction_pubkey,
                 )
+                format4_columns = self._journal_format4_columns()
                 after = 0
                 page = 10_000
                 while True:
                     rows = self._conn.execute(
                         "SELECT sequence, timestamp, action, category, key, scope, value_sha256, prev_hash, event_hash, "
-                        "author_id, metadata_json, format, commitment_salt, locator_commitment, value_commitment, "
-                        "meta_commitment, redacted FROM audit_journal WHERE sequence > ? ORDER BY sequence ASC LIMIT ?",
+                        f"author_id, metadata_json, format, {format4_columns} "
+                        "FROM audit_journal WHERE sequence > ? ORDER BY sequence ASC LIMIT ?",
                         (after, page),
                     ).fetchall()
                     for r in rows:

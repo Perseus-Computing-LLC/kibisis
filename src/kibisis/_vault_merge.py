@@ -342,6 +342,14 @@ class MergeMixin:
             metadata={"conflict_id": conflict_id, "status": status},
         )
 
+    def _merge_tables_present(self: Any) -> bool:
+        """False only on a read-only open of a file written before the merge tables existed (a
+        writable open creates them). Such a vault has no merge records; its journal still says
+        whether a merge ever left a conflict open."""
+        if not getattr(self, "read_only", False):
+            return True
+        return bool(self._table_exists("merge_conflicts") and self._table_exists("merge_peers"))
+
     def _journaled_open_conflicts(self: Any, cursor: Any) -> Dict[str, str]:
         """The open conflicts as the journal records them: ``{conflict_id: peer_vault_id}``.
 
@@ -353,7 +361,7 @@ class MergeMixin:
         removed journal row is what ``verify_audit_chain`` reports."""
         opened: Dict[str, str] = {}
         rows = cursor.execute(
-            "SELECT sequence, action, key, metadata_json, COALESCE(redacted, 0) AS redacted FROM audit_journal "
+            f"SELECT sequence, action, key, metadata_json, {self._journal_redacted_sql()} AS redacted FROM audit_journal "
             "WHERE (category = '_merge' AND action IN ('vault_merge', 'merge_conflict_closed')) "
             "OR action = 'merge_conflict_resolved' ORDER BY sequence ASC"
         ).fetchall()
@@ -392,10 +400,12 @@ class MergeMixin:
         """Raise :class:`VaultIntegrityError` when the open rows of ``merge_conflicts`` are not the
         open conflicts the journal records (see ``_journaled_open_conflicts``)."""
         expected = self._journaled_open_conflicts(cursor)
-        actual = {
-            str(r["conflict_id"])
-            for r in cursor.execute("SELECT conflict_id FROM merge_conflicts WHERE status = 'open'").fetchall()
-        }
+        actual = set()
+        if self._merge_tables_present():
+            actual = {
+                str(r["conflict_id"])
+                for r in cursor.execute("SELECT conflict_id FROM merge_conflicts WHERE status = 'open'").fetchall()
+            }
         missing = sorted(set(expected) - actual)
         extra = sorted(actual - set(expected))
         if not missing and not extra:
@@ -1582,6 +1592,8 @@ class MergeMixin:
         open rows are not the open conflicts the journal records (a row deleted, marked closed or
         put back by a writer to the file)."""
         self._check_open_conflicts(self._conn)
+        if not self._merge_tables_present():
+            return []  # a file from before merges, opened read-only; the journal check above found none open
         clauses = []
         params: List[Any] = []
         if status is not None:
