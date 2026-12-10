@@ -287,8 +287,8 @@ class MergeMixin:
 
     def _drop_unsealed_merge_records(self: Any, cursor: Any, author_id: Optional[str] = None) -> int:
         """Discard merge records that are not sealed under this vault's key (written while the vault
-        had none). Called by ``migrate_plaintext``. Unlike an entry, such a record carries no
-        signature to check before sealing it, so it is not kept: a conflict it belonged to is closed
+        had none). Called when a keyless file is adopted under a key. Unlike an entry, such a record
+        carries no signature to check before sealing it, so it is not kept: a conflict it belonged to is closed
         and a baseline is removed (journaled as ``merge_peer_reset``; the next merge with that peer
         holds every difference as a conflict). Returns how many records went."""
         if not (self._keyed and self.crypto_provider is not None and self.passphrase):
@@ -404,8 +404,8 @@ class MergeMixin:
             parts.append(f"{len(extra)} open conflict(s) were not opened by a journaled merge ({', '.join(extra[:5])})")
         raise VaultIntegrityError(
             f"{self.db_path}: merge_conflicts does not match the journal: {'; '.join(parts)}. The table was "
-            "changed outside kibisis. A new merge with the peer vault finds its conflicts again and records "
-            "what was lost."
+            "changed outside kibisis. The next merge closes open rows no journaled merge opened; a merge with "
+            "the peer vault finds a lost conflict again and records the loss."
         )
 
     def _close_conflict(
@@ -1217,18 +1217,15 @@ class MergeMixin:
                 hold(loc, kind, ent_a, ent_b, ent_base)
 
         # --- Step 4: conflicts, baseline, cursor, journal --------------------------------------------
-        # Bring this peer's open rows back in line with the journal first (see
-        # ``_journaled_open_conflicts``). A journaled open conflict whose row is gone or marked
-        # closed is journaled as lost: this merge finds the conflict again if it still exists. An
-        # open row no journaled merge opened (a resolved conflict put back, an inserted row) is
-        # closed, never kept: its snapshots are not something this vault decided to hold.
+        # Bring the open rows back in line with the journal first (see ``_journaled_open_conflicts``).
+        # A journaled open conflict with this peer whose row is gone or marked closed is journaled as
+        # lost: this merge finds the conflict again if it still exists. An open row no journaled merge
+        # opened (a resolved conflict put back, an inserted row), for any peer, is closed, never kept:
+        # its snapshots are not something this vault decided to hold.
         journaled_open = self._journaled_open_conflicts(cursor)
         open_rows = {
             str(r["conflict_id"])
-            for r in cursor.execute(
-                "SELECT conflict_id FROM merge_conflicts WHERE peer_vault_id = ? AND status = 'open'",
-                (peer_vault_id,),
-            ).fetchall()
+            for r in cursor.execute("SELECT conflict_id FROM merge_conflicts WHERE status = 'open'").fetchall()
         }
         conflict_records_lost = 0
         for cid, pid in sorted(journaled_open.items()):

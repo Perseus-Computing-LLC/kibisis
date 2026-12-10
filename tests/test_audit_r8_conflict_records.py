@@ -174,3 +174,21 @@ def test_health_does_not_report_zero_open_conflicts_when_the_records_cannot_be_t
         assert health["open_merge_conflicts_error"] == "VaultIntegrityError"
     finally:
         server.vault.close()
+
+
+def test_a_merge_closes_an_open_row_planted_for_a_vault_that_was_never_merged(tmp_path, mode):
+    """An open row naming a peer this vault never merged with makes the listing refuse. Any merge closes it, so
+    the operator is not left with a listing that refuses for good."""
+    pa, pb, cid = _open_conflict(tmp_path)
+    saved = list(_rows(pa, mode, PA, f"SELECT {COLUMNS} FROM merge_conflicts WHERE conflict_id = ?", (cid,))[0])
+    saved[0], saved[5] = "planted-conflict", "no-such-vault"
+    _edit(pa, mode, PA, f"INSERT INTO merge_conflicts ({COLUMNS}) VALUES ({', '.join('?' * 13)})", tuple(saved))
+    a, b = _open(pa, PA), _open(pb, PB)
+    try:
+        with pytest.raises(VaultIntegrityError):
+            a.list_merge_conflicts()
+        assert a.merge_from(b, origin="user", author_id="op")["conflict_records_unjournaled"] == 1
+        assert [c["conflict_id"] for c in a.list_merge_conflicts()] == [cid]
+    finally:
+        a.close()
+        b.close()

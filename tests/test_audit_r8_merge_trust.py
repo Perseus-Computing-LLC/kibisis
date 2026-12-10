@@ -175,10 +175,44 @@ def test_a_merge_leaves_no_file_beside_the_two_vaults(tmp_path: Path) -> None:
 def test_a_merge_with_a_vault_whose_journal_does_not_verify_is_refused(tmp_path: Path) -> None:
     va, vb = _pair(tmp_path)
     vb.remember("doc", "n", "new on B", origin="user", author_id="op")
-    vb._conn.execute("UPDATE audit_journal SET value_sha256 = 'f' || substr(value_sha256, 2) WHERE sequence = 1")
+    vb._conn.execute(  # change the first digit to one it is not (a fixed digit would be a no-op one time in 16)
+        "UPDATE audit_journal SET value_sha256 = CASE substr(value_sha256, 1, 1) WHEN 'f' THEN '0' ELSE 'f' END "
+        "|| substr(value_sha256, 2) WHERE sequence = 1"
+    )
     vb._conn.commit()
     before = _dump(va)
     with pytest.raises(VaultIntegrityError):
         merge_vaults(va, vb, author_id="op", origin="user")
     assert _dump(va) == before
+    va.close(), vb.close()
+
+
+def test_merge_records_a_keyless_vault_wrote_are_dropped_when_it_is_given_a_key(tmp_path: Path) -> None:
+    """A vault opened without a passphrase stores its merge records (whole entries) as plain JSON. When it is
+    adopted under a passphrase nothing vouches for them: they are dropped in the adoption, counted in its
+    report, the text leaves the columns, and the next merge holds the difference as a conflict again."""
+    pa = tmp_path / "a.sqlite"
+    va = SQLiteMemoryVault(str(pa), allow_plaintext=True, auto_gate=False)
+    va.remember("doc", "k", "seed text", origin="user", author_id="op")
+    va.export_snapshot(tmp_path / "s0.json", scope="*")
+    vb = _open(tmp_path / "b.sqlite", PASS_B)
+    vb.import_snapshot(tmp_path / "s0.json")
+    merge_vaults(va, vb, author_id="op", origin="user")
+    va.remember("doc", "k", "edit on A", origin="user", author_id="op")
+    vb.remember("doc", "k", "edit on B", origin="user", author_id="op")
+    assert va.merge_from(vb, author_id="op", origin="user")["conflicts_opened"] == 1
+    stored = va._conn.execute("SELECT peer_envelope_json FROM merge_conflicts").fetchone()[0]
+    assert "edit on B" in stored  # control: the keyless vault held the peer's text in the clear
+    va.close()
+
+    va = SQLiteMemoryVault(str(pa), passphrase=PASS_A, allow_plaintext=True, adopt_keyless=True, auto_gate=False)
+
+    assert va.integrity_upgrade["merge_records_dropped_from_keyless_vault"] == 4  # three snapshots, one baseline
+    assert va.list_merge_conflicts() == []
+    rows = va._conn.execute("SELECT local_envelope_json, peer_envelope_json, base_envelope_json FROM merge_conflicts")
+    assert not any(col for row in rows.fetchall() for col in row)
+    assert va._conn.execute("SELECT COUNT(*) FROM merge_peers").fetchone()[0] == 0
+    assert va.merge_from(vb, author_id="op", origin="user")["conflicts_opened"] == 1
+    assert len(va.list_merge_conflicts()) == 1 and va.verify_audit_chain()
+    assert not va.scrub_owed()
     va.close(), vb.close()

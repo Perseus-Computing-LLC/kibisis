@@ -401,17 +401,10 @@ class EntryIntegrityMixin:
                     refused += 1
                     continue
                 self._write_sealed(cursor, r, content, encrypt=True)
-            # Merge records written while the vault had no key are plain JSON with nothing to check
-            # them against; they are dropped, not sealed (it owes its own scrub).
-            dropped_records = self._drop_unsealed_merge_records(cursor)
             if rows:
                 self._owe_scrub(cursor)  # the old plaintext is erased by the scrub below, or by the next open
         self.scrub()
-        return {
-            "migrated": len(rows) - refused,
-            "remaining_plaintext": self.encryption_status()["plaintext"],
-            "merge_records_dropped": dropped_records,
-        }
+        return {"migrated": len(rows) - refused, "remaining_plaintext": self.encryption_status()["plaintext"]}
 
     def _sign(self, scope: str, category: str, key: str, content: str) -> str:
         if self._keyed:
@@ -1407,6 +1400,9 @@ class EntryIntegrityMixin:
                 self._write_audit_head(cursor, int(events[-1]["sequence"]), prev_hash)
             if not was_keyed:
                 self._drop_keyless_policy_records(cursor)
+                # Merge records the keyless file wrote are whole entries in plain JSON that nothing
+                # vouches for: dropped, not sealed (a later merge holds the differences again).
+                counts["merge_records_dropped_from_keyless_vault"] = self._drop_unsealed_merge_records(cursor)
             self._record_audit_event(
                 cursor=cursor,
                 action="migrate",

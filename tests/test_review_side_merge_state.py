@@ -46,8 +46,11 @@ def mode(request, monkeypatch):
         monkeypatch.setenv("KIBISIS_ALLOW_PLAINTEXT", "1")
     else:
         pytest.importorskip("sqlcipher3")
-    logging.getLogger("kibisis").setLevel(logging.ERROR)
-    return request.param
+    log = logging.getLogger("kibisis")
+    level = log.level
+    log.setLevel(logging.ERROR)  # put back below: a level left on the logger empties caplog in later tests
+    yield request.param
+    log.setLevel(level)
 
 
 def _raw(path, mode, pw):
