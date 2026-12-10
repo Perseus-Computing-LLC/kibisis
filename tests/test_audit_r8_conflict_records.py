@@ -152,3 +152,25 @@ def test_a_merge_event_marked_redacted_is_not_skipped(tmp_path, mode):
     finally:
         a.close()
         b.close()
+
+
+def test_health_does_not_report_zero_open_conflicts_when_the_records_cannot_be_trusted(tmp_path, mode):
+    """The health tool counted open conflicts and turned any error into 0. With the row deleted it now reports
+    no count and names the error class; with the table intact it reports 1 and no error."""
+    from kibisis.mcp_server import KibisisMCPServer
+
+    pa, _pb, _cid = _open_conflict(tmp_path)
+    server = KibisisMCPServer(vault=_open(pa, PA), scope="default")
+    try:
+        health = server._health()
+        assert health["open_merge_conflicts"] == 1 and health["open_merge_conflicts_error"] is None
+    finally:
+        server.vault.close()
+    _edit(pa, mode, PA, "DELETE FROM merge_conflicts")
+    server = KibisisMCPServer(vault=_open(pa, PA), scope="default")
+    try:
+        health = server._health()
+        assert health["open_merge_conflicts"] is None
+        assert health["open_merge_conflicts_error"] == "VaultIntegrityError"
+    finally:
+        server.vault.close()
