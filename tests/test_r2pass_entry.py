@@ -591,7 +591,6 @@ def test_pass_item3_exit_code_table(tmp_path, monkeypatch, capsys, env):
     }
 
 
-@pytest.mark.xfail(strict=True, reason="E2-01")
 @pytest.mark.parametrize("command", ["redact-journal", "spill-purge"])
 def test_e2_01_missing_vault_path_is_refused_and_nothing_is_created(command, tmp_path, monkeypatch, capsys, env):
     """Finding E2-01 (asserts the correct behaviour): a path that holds no vault is refused with exit 2
@@ -623,7 +622,6 @@ def test_control_e2_01_the_other_subcommands_refuse_a_missing_path(command, tmp_
     assert not gone.parent.exists()
 
 
-@pytest.mark.xfail(strict=True, reason="E2-02")
 @pytest.mark.parametrize("sequence", ["999", "0", "-5"])
 def test_e2_02_redact_journal_of_a_row_that_does_not_exist_is_not_a_success(sequence, tmp_path, monkeypatch, capsys, env):
     """Finding E2-02 (asserts the correct behaviour): naming a journal row that does not exist is
@@ -635,7 +633,6 @@ def test_e2_02_redact_journal_of_a_row_that_does_not_exist_is_not_a_success(sequ
     assert run.rc == 2, (run.rc, run.err)
 
 
-@pytest.mark.xfail(strict=True, reason="E2-02")
 def test_e2_02_spill_purge_of_an_entry_that_does_not_exist_is_not_a_success(tmp_path, monkeypatch, capsys, env):
     """Finding E2-02 (asserts the correct behaviour): --entry naming no entry is refused; the command
     does not report "after-check passed" with exit 0 for a purge that matched nothing."""
@@ -659,7 +656,6 @@ def test_control_e2_02_rows_and_entries_that_exist_are_acted_on(tmp_path, monkey
     assert _snapshot(db)["redacted"][:1] == [1]
 
 
-@pytest.mark.xfail(strict=True, reason="E2-03")
 @pytest.mark.parametrize("command", ["redact-journal", "spill-purge"])
 def test_e2_03_end_of_input_at_the_incident_question_is_a_refusal(command, tmp_path, monkeypatch, capsys, env):
     """Finding E2-03 (asserts the correct behaviour): end of input at "Type the incident id" ends with
@@ -702,7 +698,6 @@ def _vault_with_an_edited_row(tmp_path) -> Path:
     return db
 
 
-@pytest.mark.xfail(strict=True, reason="E2-12")
 def test_e2_12_redact_journal_on_a_journal_that_does_not_verify_is_not_a_success(tmp_path, monkeypatch, capsys, env):
     """Finding E2-12 (asserts the correct behaviour): when the journal does not verify (row 1 was
     edited), redact-journal of another row does not end with exit 0 as if all were well: it refuses
@@ -784,7 +779,6 @@ def test_pass_item4_incident_rule_holds_at_cli_api_screen_and_merge(tmp_path, mo
         t.close()
 
 
-@pytest.mark.xfail(strict=True, reason="E2-05")
 def test_e2_05_incident_id_that_holds_the_purged_value_is_refused(tmp_path, monkeypatch, capsys, env):
     """Finding E2-05 (asserts the correct behaviour): spill-purge refuses an incident id that contains a
     value it is asked to purge; the value is then not written into the journal or the evidence record."""
@@ -799,7 +793,6 @@ def test_e2_05_incident_id_that_holds_the_purged_value_is_refused(tmp_path, monk
     assert run.rc == 2
 
 
-@pytest.mark.xfail(strict=True, reason="E2-05")
 def test_e2_05_value_written_as_the_incident_id_can_be_removed_by_a_later_purge(tmp_path, monkeypatch, capsys, env):
     """Finding E2-05, the consequence (asserts the correct behaviour): after a purge whose incident id
     was the value, a second purge under an ordinary id leaves no copy in the journal and passes its
@@ -870,7 +863,6 @@ def test_pass_item5_verify_leaves_the_older_release_file_byte_identical(tmp_path
     assert _main(f) == _main(FIXTURE)
 
 
-@pytest.mark.xfail(strict=True, reason="E2-06")
 def test_e2_06_merge_dry_run_leaves_older_release_files_byte_identical(tmp_path, monkeypatch, capsys, env):
     """Finding E2-06 (asserts the correct behaviour): merge --dry-run ("without writing") leaves the
     target and the source byte-identical when they were written by release 0.1.0a21."""
@@ -881,7 +873,6 @@ def test_e2_06_merge_dry_run_leaves_older_release_files_byte_identical(tmp_path,
     assert (_main(target), _main(source)) == (_main(FIXTURE), _main(FIXTURE)), run.rc
 
 
-@pytest.mark.xfail(strict=True, reason="E2-07")
 def test_e2_07_conflicts_listing_leaves_an_older_release_file_byte_identical(tmp_path, monkeypatch, capsys, env):
     """Finding E2-07 (asserts the correct behaviour): conflicts without --resolve only lists, so the
     0.1.0a21 file is byte-identical afterwards."""
@@ -924,20 +915,23 @@ def _verify_in_a_directory_without_write_permission(tmp_path, monkeypatch, capsy
         os.chmod(ro, 0o755)
 
 
-@pytest.mark.xfail(strict=True, reason="E2-11")
 def test_e2_11_verify_adds_no_file_beside_the_vault(tmp_path, monkeypatch, capsys, env):
-    """Finding E2-11 (asserts the correct behaviour): verify is the read-only check, so the set of
-    files whose name starts with the vault file name is the same before and after."""
+    """Finding E2-11, as decided (binding decision D4): verify is the read-only check. It leaves the
+    vault's main file byte-identical, and the only files that may appear beside a vault in WAL mode
+    are ``<name>-wal`` and ``<name>-shm``; the help text of ``verify`` says so."""
     db = tmp_path / "a.sqlite"
     _make(db)
     before = _files(db)
     assert sorted(before) == ["a.sqlite"]
     run = _cli(monkeypatch, capsys, ["verify", "--db", db])
     assert run.rc == 0
-    assert sorted(_files(db)) == sorted(before)
+    after = _files(db)
+    assert after["a.sqlite"] == before["a.sqlite"]
+    assert set(after) - set(before) <= {"a.sqlite-wal", "a.sqlite-shm"}, sorted(after)
+    helptext = " ".join(_cli(monkeypatch, capsys, ["verify", "--help"]).out.split())
+    assert "-wal" in helptext and "-shm" in helptext
 
 
-@pytest.mark.xfail(strict=True, reason="E2-11")
 def test_e2_11_verify_of_a_vault_in_a_directory_it_cannot_write_does_not_blame_the_passphrase(
         tmp_path, monkeypatch, capsys, env):
     """Finding E2-11 (asserts the correct behaviour): with the right passphrase and a vault in a
@@ -949,16 +943,22 @@ def test_e2_11_verify_of_a_vault_in_a_directory_it_cannot_write_does_not_blame_t
 
 
 def test_control_e2_11_verify_reads_the_main_file_only_and_works_for_the_older_file(tmp_path, monkeypatch, capsys, env):
-    """Control for E2-11: verify leaves the main file byte-identical; conflicts (listing) and merge
-    --dry-run add no file; the 0.1.0a21 file (not in WAL mode) verifies in a directory without write
-    permission."""
+    """Control for E2-11: verify leaves the main file byte-identical; conflicts (listing) reads through
+    a read-only handle since E2-07 was repaired, so it leaves the main file byte-identical and may add
+    only the -wal and -shm files (binding decisions D3 and D4); merge --dry-run, which opens the vaults
+    for writing, leaves no such file behind; the 0.1.0a21 file (not in WAL mode) verifies in a
+    directory without write permission."""
     db, c = tmp_path / "a.sqlite", tmp_path / "c.sqlite"
     _make(db)
     _make(c, key="c-key")
     before = (_files(db), _files(c))
-    for argv in (["conflicts", "--db", db], ["merge", "--target", db, "--source", c, "--dry-run"]):
-        assert _cli(monkeypatch, capsys, argv, tty=False).rc == 0
-        assert (_files(db), _files(c)) == before, argv[0]
+    assert _cli(monkeypatch, capsys, ["conflicts", "--db", db], tty=False).rc == 0
+    listed = _files(db)
+    assert listed["a.sqlite"] == before[0]["a.sqlite"]
+    assert set(listed) - set(before[0]) <= {"a.sqlite-wal", "a.sqlite-shm"}, sorted(listed)
+    assert _files(c) == before[1]
+    assert _cli(monkeypatch, capsys, ["merge", "--target", db, "--source", c, "--dry-run"], tty=False).rc == 0
+    assert (_files(db), _files(c)) == before, "merge"
     assert _cli(monkeypatch, capsys, ["verify", "--db", db]).rc == 0
     assert _main(db) == before[0]["a.sqlite"]
     run = _verify_in_a_directory_without_write_permission(tmp_path, monkeypatch, capsys, "a21", FIXTURE_PASS, True)
@@ -1022,7 +1022,6 @@ def test_pass_item6_peer_passphrase_comes_from_a_key_file_and_is_never_printed(t
         v.close()
 
 
-@pytest.mark.xfail(strict=True, reason="E2-04")
 def test_e2_04_a_passphrase_given_as_an_option_value_is_not_repeated(tmp_path, monkeypatch, capsys, env):
     """Finding E2-04 (asserts the correct behaviour): when a person passes the peer passphrase itself
     after --source-passphrase, the refusal does not repeat it on stderr or stdout."""
@@ -1190,7 +1189,6 @@ def test_control_e2_08_a_file_that_is_not_a_key_is_a_clean_refusal(command, tmp_
     assert _snapshot(f, FIXTURE_PASS)["redacted"] == state["redacted"]
 
 
-@pytest.mark.xfail(strict=True, reason="E2-09")
 def test_e2_09_redact_journal_checks_the_key_file_it_is_given(tmp_path, monkeypatch, capsys, env):
     """Finding E2-09 (asserts the correct behaviour): a --redaction-key file that is not a private key
     is refused with nothing redacted, whatever the format of the rows named."""
@@ -1203,7 +1201,6 @@ def test_e2_09_redact_journal_checks_the_key_file_it_is_given(tmp_path, monkeypa
     assert run.rc == 2
 
 
-@pytest.mark.xfail(strict=True, reason="E2-09")
 @pytest.mark.parametrize("name", ["text", "empty", "ed.priv", "rsa.pub"])
 def test_e2_09_verify_checks_the_public_key_file_it_is_given(name, tmp_path, monkeypatch, capsys, env):
     """Finding E2-09 (asserts the correct behaviour): verify --redaction-pubkey with a file that is not
@@ -1449,7 +1446,6 @@ def test_pass_item8c_actions_ask_first_and_refusals_are_shown_as_refusals(tmp_pa
         v.close()
 
 
-@pytest.mark.xfail(strict=True, reason="E2-13")
 def test_e2_13_conflicts_listing_does_not_print_content_labelled_confidential(tmp_path, monkeypatch, capsys, env):
     """Finding E2-13 (asserts the correct behaviour): the conflicts listing, which needs no terminal,
     does not print the text of entries labelled sensitivity=confidential unless asked to."""

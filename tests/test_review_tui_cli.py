@@ -294,8 +294,9 @@ def test_pass_merge_dry_run_without_a_terminal_writes_no_journal_rows(tmp_path: 
 
 
 def test_tui15_redact_journal_with_redaction_key_does_not_raise_nameerror(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, keyed_env: None) -> None:
-    """Finding TUI-15. Correct behaviour: the option is read (exit 0) or refused with a message
-    (exit 2). Today the handler raises NameError after the operator confirmed. (Convention: module
+    """Finding TUI-15. Correct behaviour: the option is read and the file is parsed; this file holds
+    text that is not a key, so the command is refused with a message (exit 2; T2-05). Before the
+    TUI-15 repair the handler raised NameError after the operator confirmed. (Convention: module
     docstring.)"""
     db = tmp_path / "v.sqlite"
     _make_vault(db)
@@ -303,7 +304,7 @@ def test_tui15_redact_journal_with_redaction_key_does_not_raise_nameerror(tmp_pa
     keyfile.write_text("not a real key\n")
     rc = _cli(monkeypatch, ["redact-journal", "--db", str(db), "--incident", "INC-1", "--sequence", "1",
                             "--redaction-key", str(keyfile)], tty=True, inputs=["INC-1"])
-    assert rc in (0, 2)
+    assert rc == 2
 
 
 def test_tui15_merge_with_redaction_key_does_not_raise_nameerror(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, keyed_env: None) -> None:
@@ -316,7 +317,7 @@ def test_tui15_merge_with_redaction_key_does_not_raise_nameerror(tmp_path: Path,
     keyfile.write_text("not a real key\n")
     rc = _cli(monkeypatch, ["merge", "--target", str(target), "--source", str(source), "--dry-run",
                             "--redaction-key", str(keyfile)], tty=False)
-    assert rc in (0, 2)
+    assert rc == 2
 
 
 def test_tui15_spill_purge_with_redaction_key_does_not_raise_nameerror(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, keyed_env: None) -> None:
@@ -329,7 +330,7 @@ def test_tui15_spill_purge_with_redaction_key_does_not_raise_nameerror(tmp_path:
     rc = _cli(monkeypatch, ["spill-purge", "--db", str(db), "--incident", "INC-9", "--value", "1",
                             "--evidence", str(tmp_path / "evidence.json"), "--redaction-key", str(keyfile)],
               tty=True, inputs=["INC-9"], secrets=["SPILLED-0001 token"])
-    assert rc in (0, 1, 2)
+    assert rc == 2
 
 
 def test_control_redact_journal_without_redaction_key_works_and_wrong_confirmation_changes_nothing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, keyed_env: None, capsys: pytest.CaptureFixture) -> None:
@@ -500,18 +501,22 @@ def test_pass_sigterm_puts_the_terminal_back_and_leaves_a_valid_vault(tmp_path: 
 
 
 def test_pass_sigint_puts_the_terminal_back_and_its_traceback_holds_no_entry_content(tmp_path: Path) -> None:
-    """PASS with a note (checklist 6). SIGINT while the screen is up: ``curses.wrapper`` puts the
-    terminal back and the ``finally`` in ``_tui`` closes the vault. A KeyboardInterrupt traceback is
-    printed (Low, noted under TUI-12); the text after ``Traceback`` holds no entry content.
+    """PASS (checklist 6; TUI-12 Ctrl-C half, repaired as T2-04). SIGINT while the screen is up:
+    ``curses.wrapper`` puts the terminal back, ``_tui`` closes the vault, prints no traceback and
+    ends with exit status 130; nothing printed after the screen is taken down holds entry content.
     (Convention: module docstring.)"""
     db = tmp_path / "v.sqlite"
     _make_vault(db)
     result = _run_tui_on_pty(db, send_signal=signal.SIGINT)
     assert result["banner_seen"] is True
     assert result["restored"] is True
-    assert b"KeyboardInterrupt" in result["pty"]
-    after_traceback = result["pty"].split(b"Traceback", 1)[1]
-    assert MARKER.encode() not in after_traceback
+    assert result["rc"] == 130
+    assert b"Traceback" not in result["pty"]
+    assert b"KeyboardInterrupt" not in result["pty"]
+    # xterm's "leave the alternate screen" sequence, which curses writes when it takes the screen down.
+    assert b"\x1b[?1049l" in result["pty"]
+    after_screen = result["pty"].rsplit(b"\x1b[?1049l", 1)[1]
+    assert MARKER.encode() not in after_screen
 
 
 def test_tui02_tui_subcommand_starts_when_a_stored_key_holds_a_nul(tmp_path: Path) -> None:

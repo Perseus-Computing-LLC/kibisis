@@ -63,6 +63,35 @@ def validate_incident_id(incident_id: Any) -> str:
     return incident_id
 
 
+def refuse_ids_that_hold_a_value(
+    incident_id: str, author_id: str, values: Iterable[str], pattern: Optional[str]
+) -> None:
+    """Raise ``ValueError`` when the incident id or the author id would carry a purged value.
+
+    Both ids are written in clear into rows the purge itself adds (the tombstone, the
+    ``journal_redaction`` event, the ``spill_purge`` event) and into the evidence record, and the
+    first two kinds of row are never redacted. An id that contains a value to be purged, or that the
+    purge pattern matches, would therefore put the value back where no later command removes it. The
+    comparison is case-folded. The refusal names which id, never the value or the pattern."""
+    needle = pattern.casefold() if isinstance(pattern, str) and pattern else None
+    folded_values = [v.casefold() for v in values if isinstance(v, str) and v]
+    for label, option, ident in (
+        ("incident id", "choose another incident id", incident_id),
+        ("author id", "run the purge under another author id", author_id),
+    ):
+        folded = str(ident).casefold()
+        if any(v in folded for v in folded_values):
+            raise ValueError(
+                f"the {label} contains a value this purge is asked to remove, and the {label} is written "
+                f"into the journal and the evidence record; {option}. Nothing was changed"
+            )
+        if needle is not None and needle in folded:
+            raise ValueError(
+                f"the {label} matches the pattern this purge is asked to remove, and the {label} is written "
+                f"into the journal and the evidence record; {option}. Nothing was changed"
+            )
+
+
 _INDEX_TABLE_PREFIXES = ("entities_fts", "entities_search", "entities_terms")
 _MAX_DISTINCTIVE_WORDS = 200
 
@@ -440,6 +469,25 @@ class SpillPurgeMixin:
                     located[content] = None
         return [v for v in located if v], not_found
 
+    def spill_entries_not_found(self, entries: Iterable[Tuple[str, str, str]]) -> List[Tuple[str, str, str]]:
+        """The ``(category, key, scope)`` names among ``entries`` under which a spill purge would find
+        no value: no such entry, or one whose content cannot be read. Reads only.
+
+        For a caller that wants to refuse a mistyped name before it asks anything: ``spill_purge``
+        itself counts such a name and carries on with the rest."""
+        missing: List[Tuple[str, str, str]] = []
+        with self._op_lock:
+            cursor = self._conn.cursor()
+            try:
+                for category, key, scope in entries:
+                    name = (str(category), str(key), str(scope))
+                    row = self._fetch_row(cursor, *name)
+                    if row is None or self._readable_content(row) is None:
+                        missing.append(name)
+            finally:
+                cursor.close()
+        return missing
+
     def _spill_filed_elsewhere(self, cursor: Any, values: Sequence[str]) -> List[Dict[str, Any]]:
         """Stored rows that hold one of ``values`` where a tombstone does not look: as their category,
         or as a string (key name or value, at any depth) of their metadata.
@@ -628,6 +676,17 @@ class SpillPurgeMixin:
             if new_passphrase is not None:
                 self._rekey_preflight(new_passphrase)
 
+            # Before the write transaction: an incident id or author id that would carry a value being
+            # purged is refused with nothing written. The values are located once here, read-only, for
+            # that question alone; the transaction below locates them again and asks again.
+            reader = self._conn.cursor()
+            try:
+                refuse_ids_that_hold_a_value(
+                    incident_id, author_id, self._spill_locate(reader, entries, values, pattern)[0], pattern
+                )
+            finally:
+                reader.close()
+
             # Locate and contain: tombstones and deletes commit together, with the scrub debt.
             deleted_ids: Set[int] = set()
             protected_rows = 0
@@ -636,6 +695,8 @@ class SpillPurgeMixin:
             digests: List[str] = []
             with self._write_tx() as cursor:
                 located, not_found = self._spill_locate(cursor, entries, values, pattern)
+                # Asked again under the write lock, before the first write: a refusal here rolls back.
+                refuse_ids_that_hold_a_value(incident_id, author_id, located, pattern)
                 for number, value in enumerate(located, 1):
                     val_hash, can_hash = self._digests(value)
                     for copy in self._value_copies(cursor, "*", val_hash, can_hash):
