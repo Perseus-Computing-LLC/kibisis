@@ -175,6 +175,22 @@ def test_spill_purge_removes_an_entry_filed_under_the_value_as_its_category(tmp_
     v.close()
 
 
+def test_a_forget_request_row_is_not_protected_and_the_review_queue_copes_with_it_redacted(tmp_path):
+    """``forget_request`` rows feed the review queue, not an integrity check, and their free-text
+    reason can hold a spilled value: they stay redactable. A redacted one drops out of the queue."""
+    assert "forget_request" not in A.JOURNAL_PROTECTED_ACTIONS
+    v = _open(tmp_path / "v.sqlite")
+    v.remember("c", "k1", "value one", origin="user", author_id="op-1")
+    v.record_refusal(path="mcp", reason="reviewed_entry", scope="default", category="c", key="k1",
+                     author_id="agent-1", detail={"tool": "kibisis_forget", "requested_reason": "stale"})
+    assert [r["key"] for r in v.forget_requests("default")] == ["k1"]
+    seq = v._conn.execute("SELECT sequence FROM audit_journal WHERE action = 'forget_request'").fetchone()[0]
+    v.redact_journal_rows(incident_id="INC-F", author_id="op-1", sequences=[seq])
+    assert v.forget_requests("default") == []
+    assert v.verify_audit_chain(), v.last_chain_error
+    v.close()
+
+
 # --- the pinned redaction public key --------------------------------------------------------------------------
 
 

@@ -284,10 +284,9 @@ def test_finding_n2_02_redacting_a_tombstone_event_lets_the_row_be_deleted_unnot
     xfail(strict) while the defect exists (convention: module docstring)."""
     p = tmp_path / "v.sqlite"
     v = _tombstoned_vault(p)
-    try:
+    # The docstring's first alternative: a tombstone event is not redactable, so the call is refused.
+    with pytest.raises(ValueError, match="tombstone event, which is never redacted"):
         v.redact_journal_rows(incident_id="INC-T", author_id="alice", sequences=[_seq(v, "tombstone")])
-    except (ValueError, PermissionError):
-        pass  # a refusal is a correct outcome (the docstring's first alternative)
     assert v.verify_audit_chain()
     with pytest.raises(vault_module.TombstonedValueError):  # control inside the test: still refused
         v.remember("decision", "k", VALUE, origin="model")
@@ -301,10 +300,8 @@ def test_finding_n2_02_redacting_the_spill_tombstone_event_lets_the_purged_value
     xfail(strict) (convention: module docstring)."""
     p = tmp_path / "v.sqlite"
     v, _ = _spilled_vault(p)
-    try:
+    with pytest.raises(ValueError, match="tombstone event, which is never redacted"):
         v.redact_journal_rows(incident_id="INC-T", author_id="op-1", sequences=[_seq(v, "tombstone")])
-    except (ValueError, PermissionError):
-        pass  # a refusal is a correct outcome
     assert v.verify_audit_chain()
     v.close()
     _file_writer(p, DELETE_TOMBSTONES)
