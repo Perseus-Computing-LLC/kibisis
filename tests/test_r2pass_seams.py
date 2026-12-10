@@ -5,6 +5,10 @@ Convention (brief): a ``test_finding_...`` test ASSERTS THE CORRECT BEHAVIOUR an
 ``xfail(strict=True, reason="<ID>")`` while the defect exists; each has a passing ``test_control_...``
 beside it; a check that held is a plain passing ``test_pass_...``. Every vault lives under ``tmp_path``;
 passphrases and values are made up. Nothing here changes product code.
+
+After the review: S2-01 to S2-05, S2-07 and S2-08 are repaired and their marks removed, so their
+docstrings describe the defect as it was at commit 6ca2f51. The S2-08 control no longer expects the
+refusal. S2-06 (verifier parity, informational) is open and keeps its mark.
 """
 from __future__ import annotations
 
@@ -271,7 +275,6 @@ def test_control_s2_01_the_cosigning_rule_holds_on_an_untouched_vault(tmp_path):
     assert v.verify_audit_chain(), v.last_chain_error
 
 
-@pytest.mark.xfail(strict=True, reason="S2-01")
 def test_finding_s2_01_a_legacy_mac_put_back_removes_the_cosigning_rule(tmp_path):
     """S2-01 (Medium). The pin row is deleted and the vault's old legacy-set meta MAC is put back (the
     legacy set never covered the pin). The writable open accepts that MAC, drops the unsigned quorum and
@@ -290,7 +293,6 @@ def test_finding_s2_01_a_legacy_mac_put_back_removes_the_cosigning_rule(tmp_path
         v.redact_journal_rows(incident_id="INC-M", author_id="op-1", sequences=[3])
 
 
-@pytest.mark.xfail(strict=True, reason="S2-01")
 @pytest.mark.parametrize("read_only", [True, False])
 def test_finding_s2_01_a_legacy_mac_put_back_signs_in_another_signers_pin(tmp_path, read_only):
     """S2-01 (Medium). The pin is replaced by signer ``b``'s, the redaction record is re-signed by ``b``
@@ -323,7 +325,6 @@ def test_control_s2_02_adoption_without_a_planted_pin_leaves_none(tmp_path):
     assert v.verify_audit_chain(), v.last_chain_error
 
 
-@pytest.mark.xfail(strict=True, reason="S2-02")
 def test_finding_s2_02_adoption_signs_a_pin_nobody_signed(tmp_path):
     """S2-02 (Low). A file with no passphrase carries a ``redaction_pubkey_pin`` row (anyone who can write
     the file can put one there). Adoption drops the other unsigned policy rows (quorum, quorum floor,
@@ -366,13 +367,10 @@ def test_control_s2_08_a_keyless_vault_without_a_redacted_row_is_adopted(tmp_pat
     v.close()
     q = tmp_path / "r.sqlite"
     _keyless_vault(q, legacy, redact=True)
-    with pytest.raises(VaultIntegrityError):  # the refusal the finding is about; it must not damage the file
-        _open(q, PASS, adopt_keyless=True)
     v = _open(q, None)
     assert v.verify_audit_chain(), v.last_chain_error
 
 
-@pytest.mark.xfail(strict=True, reason="S2-08")
 @pytest.mark.parametrize("legacy", [False, True])
 def test_finding_s2_08_a_keyless_vault_with_a_redacted_row_cannot_be_adopted(tmp_path, legacy):
     """S2-08 (Medium). A vault used without a passphrase has one redacted journal row (``redact_journal_rows``
@@ -448,7 +446,6 @@ def test_control_s2_03_the_closed_conflict_lists_and_a_vault_merge_row_is_refuse
         va.redact_journal_rows(incident_id="INC", author_id="op", sequences=[merge_seq])
 
 
-@pytest.mark.xfail(strict=True, reason="S2-03")
 def test_finding_s2_03_redacting_a_merge_conflict_closed_row_breaks_the_conflict_list(tmp_path):
     """S2-03 (Medium). ``merge_conflict_closed`` is the row ``_journaled_open_conflicts`` relies on to take
     a conflict out of the open set (its docstring: "it never has to be redacted"), but it is not in
@@ -563,7 +560,6 @@ def test_control_s2_04_a_value_held_only_in_conflict_text_is_cleared(tmp_path):
     assert record["after_check"]["other_tables"] == 0
 
 
-@pytest.mark.xfail(strict=True, reason="S2-04")
 def test_finding_s2_04_a_purged_key_name_stays_in_the_closed_conflict_record(tmp_path):
     """S2-04 (Medium). The value is part of the KEY of an entry that has an open conflict. The purge deletes
     the entry, redacts its journal rows, closes the conflict and clears its snapshots, but leaves
@@ -627,7 +623,6 @@ def test_pass_item4_every_dropped_merge_record_is_journaled_and_merging_resumes(
     assert k.verify_audit_chain() and vb.verify_audit_chain()
 
 
-@pytest.mark.xfail(strict=True, reason="S2-05")
 def test_finding_s2_05_the_adoption_record_counts_snapshots_not_merge_records(tmp_path):
     """S2-05 (Informational). The vault held two merge records (one conflict, one baseline) and two are
     journaled as dropped, but ``merge_records_dropped_from_keyless_vault`` in the ``migrate`` event is 4:
@@ -965,7 +960,6 @@ def test_control_s2_07_unreadable_metadata_is_a_verdict(tmp_path):
         assert v.verify_audit_chain() is False and "metadata_json" in v.last_chain_error
 
 
-@pytest.mark.xfail(strict=True, reason="S2-07")
 def test_finding_s2_07_deeply_nested_metadata_raises_instead_of_a_verdict(tmp_path):
     """S2-07 (Low). ``verify_audit_chain`` parses ``metadata_json`` before any hash is checked and catches
     TypeError and ValueError only: a row whose stored text is 200 000 nested arrays (400 kB, written by

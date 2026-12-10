@@ -207,7 +207,7 @@ def test_merge_records_a_keyless_vault_wrote_are_dropped_when_it_is_given_a_key(
 
     va = SQLiteMemoryVault(str(pa), passphrase=PASS_A, allow_plaintext=True, adopt_keyless=True, auto_gate=False)
 
-    assert va.integrity_upgrade["merge_records_dropped_from_keyless_vault"] == 4  # three snapshots, one baseline
+    assert va.integrity_upgrade["merge_records_dropped_from_keyless_vault"] == 2  # one conflict, one baseline
     assert va.list_merge_conflicts() == []
     rows = va._conn.execute("SELECT local_envelope_json, peer_envelope_json, base_envelope_json FROM merge_conflicts")
     assert not any(col for row in rows.fetchall() for col in row)

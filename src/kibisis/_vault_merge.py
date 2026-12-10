@@ -313,7 +313,7 @@ class MergeMixin:
                 except VaultIntegrityError:
                     bad += 1
             if bad:
-                dropped += bad
+                dropped += 1  # one record, however many of its snapshots were unsealed
                 self._close_conflict(cursor, cid, "purged", author_id, "closed: its record was not sealed", now)
         for r in cursor.execute("SELECT peer_vault_id, baseline_envelope_json FROM merge_peers").fetchall():
             try:
@@ -426,11 +426,16 @@ class MergeMixin:
         )
 
     def _close_conflict(
-        self: Any, cursor: Any, conflict_id: str, status: str, author_id: Optional[str], note: str, now: float
+        self: Any, cursor: Any, conflict_id: str, status: str, author_id: Optional[str], note: str, now: float,
+        *, blank_name: bool = False,
     ) -> None:
         """Close a conflict and clear its snapshots: a closed conflict keeps no entry text, so a
         status edited back to ``open`` has nothing to apply. A conflict that was open is journaled
-        as closed."""
+        as closed.
+
+        ``blank_name`` also clears the entry's category and key from the record. A purge sets it:
+        the value being removed may be part of the entry's name, and the row would keep it in
+        clear. The journal still says, by conflict id, that the conflict left the open set."""
         was = cursor.execute("SELECT status FROM merge_conflicts WHERE conflict_id = ?", (conflict_id,)).fetchone()
         if was is not None and was["status"] == "open":
             self._journal_conflict_closed(cursor, conflict_id, status, author_id)
@@ -443,6 +448,8 @@ class MergeMixin:
             """,
             (status, now, author_id, note, conflict_id),
         )
+        if blank_name:
+            cursor.execute("UPDATE merge_conflicts SET category = '', key = '' WHERE conflict_id = ?", (conflict_id,))
 
     def _snapshot_digests(self: Any, snap: Dict[str, Any]) -> List[Tuple[str, str]]:
         """Digests of every place a captured entry holds a value: the ones the write gate matches."""
@@ -544,7 +551,8 @@ class MergeMixin:
             if hits:
                 removed += hits
                 self._close_conflict(
-                    cursor, cid, "purged", author_id, "closed: a value it held was removed from the vault", now
+                    cursor, cid, "purged", author_id, "closed: a value it held was removed from the vault", now,
+                    blank_name=True,
                 )
         for r in cursor.execute("SELECT peer_vault_id, baseline_envelope_json FROM merge_peers").fetchall():
             pid = r["peer_vault_id"]
