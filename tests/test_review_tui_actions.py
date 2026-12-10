@@ -693,7 +693,14 @@ def test_pass_controller_writes_are_journaled_under_the_given_author_and_keep_th
         assert ctrl.resolve_selected_conflict("keep_local") is True
         counts.append(_journal_len(va))
         ctrl.switch_tab(2)
+        # Row 1 of the tab is the merge_conflict_closed row the resolution wrote. It is a record the
+        # open-conflict check reads back (second-pass review S2-07), so the screen refuses it and
+        # writes nothing; the redaction is made on the next row down.
         ctrl.selected_index = 1
+        assert ctrl.redact_selected_journal_row("INC-1") is False
+        assert "merge_conflict_closed" in ctrl.status_message and "cannot be redacted" in ctrl.status_message
+        assert _journal_len(va) == counts[2]
+        ctrl.selected_index = 2
         assert ctrl.redact_selected_journal_row("INC-1") is True
         counts.append(_journal_len(va))
         assert counts[0] < counts[1] < counts[2] < counts[3]
