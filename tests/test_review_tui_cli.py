@@ -70,6 +70,7 @@ def _run_tui_on_pty(
     keys: bytes = b"q",
     send_signal: Optional[int] = None,
     stdout_to_pipe: bool = False,
+    argv: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
     """Run the `tui` subcommand with stdin (and stderr) on a 24x80 pseudo-terminal. Once the banner
     has been drawn, send ``keys`` or ``send_signal``. Returns exit status, the bytes written to the
@@ -78,7 +79,7 @@ def _run_tui_on_pty(
     fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
     before = termios.tcgetattr(slave)
     proc = subprocess.Popen(
-        _tui_argv(db), stdin=slave, stderr=slave,
+        argv or _tui_argv(db), stdin=slave, stderr=slave,
         stdout=subprocess.PIPE if stdout_to_pipe else slave,
         env=_child_env(term), close_fds=True, start_new_session=True,
     )
@@ -189,7 +190,6 @@ def test_control_tui_runs_on_a_pty_and_quits_with_q(tmp_path: Path) -> None:
     assert b"Traceback" not in result["pty"]
 
 
-@pytest.mark.xfail(strict=True, reason="TUI-12: TERM=dumb ends the tui subcommand with an uncaught curses.error traceback")
 def test_tui12_dumb_terminal_gets_a_clear_refusal_not_a_traceback(tmp_path: Path) -> None:
     """Finding TUI-12. Correct behaviour: a terminal that cannot run the screen gets a one-line
     message and a documented exit code. Today ``curses.curs_set`` raises ``curses.error`` and a
@@ -201,7 +201,6 @@ def test_tui12_dumb_terminal_gets_a_clear_refusal_not_a_traceback(tmp_path: Path
     assert result["rc"] in (2, 3)
 
 
-@pytest.mark.xfail(strict=True, reason="TUI-12: TERM unset ends the tui subcommand with an uncaught curses.error traceback")
 def test_tui12_unset_term_gets_a_clear_refusal_not_a_traceback(tmp_path: Path) -> None:
     """Finding TUI-12, TERM unset (``setupterm: could not find terminal``). (Convention: module
     docstring.)"""
@@ -224,7 +223,6 @@ def test_pass_traceback_on_unusable_terminal_holds_no_entry_content(tmp_path: Pa
         assert result["restored"] is True
 
 
-@pytest.mark.xfail(strict=True, reason="TUI-13: with stdout redirected the TUI still runs and writes entry content into the pipe")
 def test_tui13_stdout_not_a_terminal_does_not_receive_entry_content(tmp_path: Path) -> None:
     """Finding TUI-13. ``require_terminal`` checks stdin only. Correct behaviour: with stdout not a
     terminal the subcommand refuses, and in any case writes no entry content to the pipe or file.
@@ -241,18 +239,21 @@ def test_tui13_stdout_not_a_terminal_does_not_receive_entry_content(tmp_path: Pa
 # --------------------------------------------------------------------------------------------
 
 
-@pytest.mark.xfail(strict=True, reason="TUI-14: tui --db <missing path> creates an empty vault and shows an empty, valid queue")
 def test_tui14_tui_on_a_missing_path_does_not_create_a_vault(tmp_path: Path) -> None:
     """Finding TUI-14. Correct behaviour: a path that holds no vault is refused. Today a new vault
     (and its parent directory) is created and the operator sees ``(no items)`` and ``Audit chain
     VALID.``, which reads as "nothing to review". (Convention: module docstring.)"""
     missing = tmp_path / "typo-dir" / "vault.sqlite"
     result = _run_tui_on_pty(missing)
-    assert result["banner_seen"] is True
+    # The fix refuses the path (exit code 2, one line), so no screen is drawn. The review test
+    # expected the banner here because it left open whether the screen comes up without a vault.
+    assert result["banner_seen"] is False
+    assert result["rc"] == 2
+    assert b"no vault at" in result["pty"] and b"Traceback" not in result["pty"]
     assert not missing.exists()
+    assert not missing.parent.exists()
 
 
-@pytest.mark.xfail(strict=True, reason="TUI-14: merge --dry-run creates a vault file at a missing --source path, without a terminal")
 def test_tui14_merge_dry_run_does_not_create_a_missing_source_vault(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, keyed_env: None) -> None:
     """Finding TUI-14, merge variant: ``--dry-run`` ("preview ... without writing") needs no
     terminal and creates the missing source vault. (Convention: module docstring.)"""
@@ -263,7 +264,6 @@ def test_tui14_merge_dry_run_does_not_create_a_missing_source_vault(tmp_path: Pa
     assert not missing.exists()
 
 
-@pytest.mark.xfail(strict=True, reason="TUI-14: conflicts --db <missing path> creates a vault file, without a terminal")
 def test_tui14_conflicts_listing_does_not_create_a_missing_vault(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, keyed_env: None) -> None:
     """Finding TUI-14, conflicts variant. (Convention: module docstring.)"""
     missing = tmp_path / "typo-dir" / "vault.sqlite"
@@ -293,7 +293,6 @@ def test_pass_merge_dry_run_without_a_terminal_writes_no_journal_rows(tmp_path: 
 # --------------------------------------------------------------------------------------------
 
 
-@pytest.mark.xfail(strict=True, reason="TUI-15: redact-journal --redaction-key raises NameError: name 'Path' is not defined")
 def test_tui15_redact_journal_with_redaction_key_does_not_raise_nameerror(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, keyed_env: None) -> None:
     """Finding TUI-15. Correct behaviour: the option is read (exit 0) or refused with a message
     (exit 2). Today the handler raises NameError after the operator confirmed. (Convention: module
@@ -307,7 +306,6 @@ def test_tui15_redact_journal_with_redaction_key_does_not_raise_nameerror(tmp_pa
     assert rc in (0, 2)
 
 
-@pytest.mark.xfail(strict=True, reason="TUI-15: merge --redaction-key raises NameError: name 'Path' is not defined")
 def test_tui15_merge_with_redaction_key_does_not_raise_nameerror(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, keyed_env: None) -> None:
     """Finding TUI-15, merge variant (reachable with ``--dry-run``, so without a terminal).
     (Convention: module docstring.)"""
@@ -321,7 +319,6 @@ def test_tui15_merge_with_redaction_key_does_not_raise_nameerror(tmp_path: Path,
     assert rc in (0, 2)
 
 
-@pytest.mark.xfail(strict=True, reason="TUI-15: spill-purge --redaction-key raises NameError after the value was typed and confirmed")
 def test_tui15_spill_purge_with_redaction_key_does_not_raise_nameerror(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, keyed_env: None) -> None:
     """Finding TUI-15, spill-purge variant: the purge an operator asked for during an incident does
     not happen. (Convention: module docstring.)"""
@@ -396,17 +393,27 @@ def test_pass_merge_has_no_passphrase_argument_and_refusals_hold_no_passphrase(t
     assert PASS_A not in err and PASS_B not in err
 
 
-@pytest.mark.xfail(strict=True, reason="TUI-17: the merge subcommand cannot open a peer vault that has its own passphrase")
 def test_tui17_merge_subcommand_can_merge_vaults_with_different_passphrases(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, keyed_env: None) -> None:
     """Finding TUI-17. Design section 6 (R8) requires merging vaults with different passphrases;
     the library does it (tests/test_r8_symmetric_merge.py). Correct behaviour: the subcommand has an
     unechoed way to give the peer's passphrase. Today it opens both with one environment
-    passphrase and refuses. (Convention: module docstring.)"""
+    passphrase and refuses. The fix takes the peer's passphrase from a key file
+    (``--source-passphrase-file``), not from a prompt, and asks before writing (TUI-06), so this
+    test gives a key file and answers the question. (Convention: module docstring.)"""
     target, source = tmp_path / "a.sqlite", tmp_path / "b.sqlite"
     _make_vault(target, key="only-a")
     _make_vault(source, key="only-b", passphrase=PASS_B)
-    rc = _cli(monkeypatch, ["merge", "--target", str(target), "--source", str(source)], tty=True, secrets=[PASS_B])
+    keyfile = tmp_path / "peer.key"
+    keyfile.write_text(PASS_B + "\n")
+    keyfile.chmod(0o600)
+    rc = _cli(monkeypatch, ["merge", "--target", str(target), "--source", str(source),
+                            "--source-passphrase-file", str(keyfile)], tty=True, inputs=["yes"])
     assert rc == 0
+    vault = SQLiteMemoryVault(str(target), passphrase=PASS_A, auto_gate=False)
+    try:
+        assert vault.get("note", "only-b") is not None
+    finally:
+        vault.close()
 
 
 # --------------------------------------------------------------------------------------------
@@ -414,7 +421,6 @@ def test_tui17_merge_subcommand_can_merge_vaults_with_different_passphrases(tmp_
 # --------------------------------------------------------------------------------------------
 
 
-@pytest.mark.xfail(strict=True, reason="TUI-06: merge writes to the target with no confirmation prompt")
 def test_tui06_merge_asks_before_writing_and_an_empty_answer_means_no(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, keyed_env: None) -> None:
     """Finding TUI-06, CLI part. ``spill-purge`` and ``redact-journal`` ask the operator to type the
     incident id; ``merge`` asks nothing. Correct behaviour: a prompt whose empty answer changes
@@ -449,7 +455,6 @@ def _open_conflicts(db: Path) -> int:
         vault.close()
 
 
-@pytest.mark.xfail(strict=True, reason="TUI-06: conflicts --resolve ID applies the default decision keep_local with no confirmation")
 def test_tui06_conflict_resolution_asks_before_writing_and_an_empty_answer_means_no(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, keyed_env: None) -> None:
     """Finding TUI-06, CLI part: ``conflicts --resolve ID`` with no ``--decision`` closes the
     conflict as ``keep_local`` without asking. (Convention: module docstring.)"""
@@ -509,7 +514,6 @@ def test_pass_sigint_puts_the_terminal_back_and_its_traceback_holds_no_entry_con
     assert MARKER.encode() not in after_traceback
 
 
-@pytest.mark.xfail(strict=True, reason="TUI-02: one stored key holding a NUL ends the tui subcommand with a traceback at start-up")
 def test_tui02_tui_subcommand_starts_when_a_stored_key_holds_a_nul(tmp_path: Path) -> None:
     """Finding TUI-02, end to end. ``_draw_screen`` is called outside any ``try`` in the key loop, so
     the ``ValueError`` from ``addnstr`` leaves ``curses.wrapper`` and the process. Correct behaviour:
@@ -524,14 +528,26 @@ def test_tui02_tui_subcommand_starts_when_a_stored_key_holds_a_nul(tmp_path: Pat
 
 
 def test_pass_exception_inside_the_loop_puts_the_terminal_back_and_prints_no_entry_content(tmp_path: Path) -> None:
-    """PASS (checklist 6, "an exception inside the loop"). When the loop dies of the TUI-02
-    ``ValueError``, ``curses.wrapper`` puts the terminal modes back, the traceback holds no stored
-    content, and the vault opens with a valid chain afterwards. (Convention: module docstring.)"""
+    """PASS (checklist 6, "an exception inside the loop"). When the loop dies of an exception,
+    ``curses.wrapper`` puts the terminal modes back, the traceback holds no stored content, and the
+    vault opens with a valid chain afterwards. At the review base the TUI-02 ``ValueError`` (a
+    stored NUL) ended the loop; since that fix a stored value cannot, so the child replaces the
+    frame drawing with a function that raises. (Convention: module docstring.)"""
     db = tmp_path / "v.sqlite"
     _make_vault(db, key="k\x00x")
-    result = _run_tui_on_pty(db)
+    child = (
+        "import sys\n"
+        "from kibisis import tui\n"
+        "from kibisis import __main__ as cli\n"
+        "def broken(stdscr, ctrl):\n"
+        "    ctrl.current_items()\n"
+        "    raise RuntimeError('drawing failed')\n"
+        "tui._draw_frame = broken\n"
+        "sys.exit(cli.main(['tui', '--db', sys.argv[1]]))\n"
+    )
+    result = _run_tui_on_pty(db, argv=[sys.executable, "-c", child, str(db)])
     assert result["rc"] == 1
-    assert b"ValueError: embedded null character" in result["pty"]
+    assert b"RuntimeError: drawing failed" in result["pty"]
     assert result["restored"] is True
     assert MARKER.encode() not in result["pty"]
     vault = SQLiteMemoryVault(str(db), passphrase=PASS_A, auto_gate=False)
@@ -541,7 +557,6 @@ def test_pass_exception_inside_the_loop_puts_the_terminal_back_and_prints_no_ent
         vault.close()
 
 
-@pytest.mark.xfail(strict=True, reason="TUI-18: SIGHUP kills the TUI without restoring the terminal modes")
 def test_tui18_sighup_puts_the_terminal_back(tmp_path: Path) -> None:
     """Finding TUI-18 (Low). Correct behaviour: on SIGHUP the screen is torn down like on SIGTERM.
     Today the default action kills the process and the terminal is left with echo and line mode

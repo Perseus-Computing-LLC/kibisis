@@ -145,7 +145,6 @@ def test_pass_navigation_keys_change_nothing_in_the_vault(tmp_path: Path, monkey
 # --------------------------------------------------------------------------------------------
 
 
-@pytest.mark.xfail(strict=True, reason="TUI-04: reject calls vault.tombstone_value, which does not exist")
 def test_tui04_reject_key_removes_the_candidate_and_blocks_its_value(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Finding TUI-04. Correct behaviour (help line: ``[r] reject+tombstone``): after ``r`` the
     candidate is gone from the queue and the same value is refused when a model writes it again.
@@ -154,7 +153,7 @@ def test_tui04_reject_key_removes_the_candidate_and_blocks_its_value(tmp_path: P
     vault = _vault(tmp_path)
     try:
         vault.remember("note", "bad", "a wrong fact", origin="model", author_id="agent")
-        screen = _KeyScreen(["r"])
+        screen = _KeyScreen(["r"], prompt_answers=["yes"])  # the answer to the question TUI-06 added
         assert _run_loop(monkeypatch, vault, screen) == 0
         assert [c["key"] for c in TuiController(vault, author_id="op").candidate_entries()] == []
         with pytest.raises(TombstonedValueError):
@@ -166,11 +165,18 @@ def test_tui04_reject_key_removes_the_candidate_and_blocks_its_value(tmp_path: P
 def test_pass_failed_action_shows_an_error_and_claims_no_success(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """PASS (checklist 7) and positive control for TUI-04: when an action raises inside the loop the
     status row starts ``Error:``, does not say ``Rejected``, the entry stays a candidate, the loop
-    keeps running, and the error text holds no entry content. (Convention: module docstring.)"""
+    keeps running, and the error text holds no entry content. At the review base the reject key
+    raised by itself (TUI-04); since that fix the vault call is made to raise here, and the
+    question TUI-06 added is answered. (Convention: module docstring.)"""
     vault = _vault(tmp_path)
     try:
         vault.remember("note", "bad", "a wrong fact", origin="model", author_id="agent")
-        screen = _KeyScreen(["r", "j"])
+
+        def refuse(*args: Any, **kwargs: Any) -> None:
+            raise RuntimeError("the vault refused the verdict")
+
+        monkeypatch.setattr(vault, "review_entity", refuse)
+        screen = _KeyScreen(["r", "j"], prompt_answers=["yes"])
         assert _run_loop(monkeypatch, vault, screen) == 0
         status = screen.frames[-1][-1]
         assert status.startswith("Error: ")
@@ -186,7 +192,6 @@ def test_pass_failed_action_shows_an_error_and_claims_no_success(tmp_path: Path,
 # --------------------------------------------------------------------------------------------
 
 
-@pytest.mark.xfail(strict=True, reason="TUI-05: admit acts on index 0 of a re-queried list, not on the entry that was displayed")
 def test_tui05_admit_applies_to_the_entry_that_was_displayed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Finding TUI-05. The screen shows ``reviewed`` selected. A model write lands after that frame
     and before the ``a`` keypress. Correct behaviour: ``a`` admits ``reviewed`` (or refuses because
@@ -201,7 +206,7 @@ def test_tui05_admit_applies_to_the_entry_that_was_displayed(tmp_path: Path, mon
             shown.append(screen.last_frame())
             vault.remember("note", "injected", "text the operator never saw", origin="model", author_id="agent")
 
-        screen = _KeyScreen(["a"], before_key=model_writes_before_the_keypress)
+        screen = _KeyScreen(["a"], prompt_answers=["yes"], before_key=model_writes_before_the_keypress)
         assert _run_loop(monkeypatch, vault, screen) == 0
         assert "Entry: default/note:reviewed  (origin=model)" in shown[0]
         assert "injected" not in shown[0]
@@ -217,7 +222,7 @@ def test_control_admit_applies_to_the_displayed_entry_when_nothing_changes(tmp_p
     vault = _vault(tmp_path)
     try:
         vault.remember("note", "reviewed", "text the operator read", origin="model", author_id="agent")
-        screen = _KeyScreen(["a"])
+        screen = _KeyScreen(["a"], prompt_answers=["yes"])  # the answer to the question TUI-06 added
         assert _run_loop(monkeypatch, vault, screen) == 0
         assert _state(vault, "note", "reviewed") == EpistemicState.VERIFIED
     finally:
@@ -229,7 +234,6 @@ def _redacted_sequences(vault: SQLiteMemoryVault) -> List[int]:
     return [int(r[0]) for r in rows]
 
 
-@pytest.mark.xfail(strict=True, reason="TUI-05: journal redaction acts on a list index re-queried after the incident prompt")
 def test_tui05_redaction_applies_to_the_journal_row_that_was_selected(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Finding TUI-05, Audit tab. The operator selects journal row #2 and presses ``x``; while the
     incident-id prompt is open a model write appends a journal row. Correct behaviour: row #2 is
@@ -270,7 +274,6 @@ def test_control_redaction_applies_to_the_selected_row_when_nothing_changes(tmp_
 # --------------------------------------------------------------------------------------------
 
 
-@pytest.mark.xfail(strict=True, reason="TUI-06: a repeated admit key admits one entry per repeat with no confirmation")
 def test_tui06_key_repeat_on_admit_cannot_admit_entries_nobody_looked_at(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Finding TUI-06. Correct behaviour: an admission needs a confirmation that names the entry,
     so three ``a`` key codes in a row (auto-repeat, or pasted text) admit at most one entry. Today
@@ -296,7 +299,6 @@ def _conflicted_pair(tmp_path: Path) -> Tuple[SQLiteMemoryVault, SQLiteMemoryVau
     return va, vb
 
 
-@pytest.mark.xfail(strict=True, reason="TUI-06: one 'x' key resolves a merge conflict as reject_both with no confirmation")
 def test_tui06_single_key_cannot_reject_both_sides_of_a_conflict(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Finding TUI-06, Merge Conflicts tab. ``x`` means "redact row" on the Audit tab and
     "reject_both" here. Correct behaviour: the conflict stays open until a confirmation naming it
@@ -311,7 +313,6 @@ def test_tui06_single_key_cannot_reject_both_sides_of_a_conflict(tmp_path: Path,
         vb.close()
 
 
-@pytest.mark.xfail(strict=True, reason="TUI-06: one 'c' key runs scrub (checkpoint + VACUUM + index rebuild) with no confirmation")
 def test_tui06_single_key_cannot_start_a_vault_scrub(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Finding TUI-06, Health tab. (Convention: module docstring.)"""
     vault = _vault(tmp_path)
@@ -331,7 +332,7 @@ def test_control_conflict_fixture_opens_one_conflict_and_take_peer_resolves_it(t
     va, vb = _conflicted_pair(tmp_path)
     try:
         assert len(va.list_merge_conflicts(status="open")) == 1
-        screen = _KeyScreen(["2", "p"])
+        screen = _KeyScreen(["2", "p"], prompt_answers=["yes"])  # the answer to the question TUI-06 added
         assert _run_loop(monkeypatch, va, screen) == 0
         assert va.list_merge_conflicts(status="open") == []
         assert va.get("doc", "shared").content == "peer text"
@@ -345,7 +346,6 @@ def test_control_conflict_fixture_opens_one_conflict_and_take_peer_resolves_it(t
 # --------------------------------------------------------------------------------------------
 
 
-@pytest.mark.xfail(strict=True, reason="TUI-07: TUI dispute rewrites the entry as origin=user and drops its metadata")
 def test_tui07_dispute_keeps_the_entry_origin_author_and_metadata(tmp_path: Path) -> None:
     """Finding TUI-07. Correct behaviour (what ``review_entity(..., 'disputed')`` does): the entry
     stays model-written, keeps its author and metadata, and gains a ``human_reviews`` record. Today
@@ -395,7 +395,6 @@ def _damage_envelope(vault: SQLiteMemoryVault) -> None:
     vault._conn.commit()
 
 
-@pytest.mark.xfail(strict=True, reason="TUI-07: disputing an unreadable entry overwrites it with the '<unreadable: ...>' placeholder")
 def test_tui07_dispute_of_an_unreadable_entry_does_not_overwrite_it(tmp_path: Path) -> None:
     """Finding TUI-07, unreadable variant. An entry whose sealed envelope does not open is listed
     with content ``<unreadable: ...>``. Correct behaviour: disputing it leaves the stored row alone
@@ -440,7 +439,6 @@ def test_control_damaged_envelope_is_reported_by_get_and_listed_as_unreadable(tm
 # --------------------------------------------------------------------------------------------
 
 
-@pytest.mark.xfail(strict=True, reason="TUI-08: status says 'Admitted' while the quorum holds the entry at candidate")
 def test_tui08_status_does_not_claim_admission_while_quorum_is_unmet(tmp_path: Path) -> None:
     """Finding TUI-08. With a quorum of 2 (the default of ``open_vault``) one account's ``a`` records
     one attestation and the entry stays a candidate. Correct behaviour: the status reports the
@@ -497,6 +495,13 @@ def _admit_through_tui_subcommand(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     monkeypatch.setenv("KIBISIS_PASSPHRASE", PASS_A)
     monkeypatch.setenv("KIBISIS_VERIFICATION_QUORUM", "2")
     monkeypatch.setattr(cli.sys.stdin, "isatty", lambda: True)
+    # Since the TUI-13 and TUI-14 fixes `tui` checks stdout and the terminal type (stubbed here, as
+    # in ``_run_loop``) and needs an existing vault file. This open does not pin the quorum, so the
+    # file stores none before `tui` runs.
+    monkeypatch.setattr(tui, "require_terminal", lambda name: None)
+    created = open_vault(str(db))
+    assert created.verification_quorum_stored is None
+    created.close()
 
     def one_admission(vault: Any, *, scope: Optional[str] = None) -> int:
         vault.remember("note", "c1", "model text", origin="model", author_id="agent")
@@ -507,7 +512,6 @@ def _admit_through_tui_subcommand(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     assert cli.main(["tui", "--db", str(db)]) == 0
 
 
-@pytest.mark.xfail(strict=True, reason="TUI-09: _tui calls open_vault without pin_quorum=True, so the quorum is never stored")
 def test_tui09_tui_subcommand_pins_the_quorum_like_the_review_commands(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Finding TUI-09. Design 5.2: every TUI write "enforces pinned quorum (never bypasses it)".
     Correct behaviour: after a verdict through ``tui`` the vault file stores quorum 2, and a later
@@ -540,7 +544,6 @@ def test_control_review_style_open_pins_the_quorum_and_refuses_a_lower_one(tmp_p
 # --------------------------------------------------------------------------------------------
 
 
-@pytest.mark.xfail(strict=True, reason="TUI-10: a second 'x' lands on the new journal_redaction event and breaks the chain")
 def test_tui10_redacting_twice_from_the_top_row_keeps_the_chain_valid(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Finding TUI-10. After redacting the top row, the new ``journal_redaction`` event becomes the
     top row and stays selected. Correct behaviour: a second redaction there is refused (or keeps the
@@ -552,7 +555,10 @@ def test_tui10_redacting_twice_from_the_top_row_keeps_the_chain_valid(tmp_path: 
             vault.remember("note", "c%d" % n, "text %d" % n, origin="model", author_id="agent")
         screen = _KeyScreen(["3", "x", "x"], prompt_answers=["INC-1", "INC-1"])
         assert _run_loop(monkeypatch, vault, screen) == 0
-        assert screen.prompts == 2
+        # One prompt, not two: the second x is refused before any prompt, because the screen does
+        # not offer redaction for a redacted row or for a journal_redaction record.
+        assert screen.prompts == 1
+        assert _redacted_sequences(vault) == [3]
         assert vault.verify_audit_chain() is True
     finally:
         vault.close()
@@ -596,7 +602,6 @@ def test_control_one_redaction_from_the_top_row_keeps_the_chain_valid(tmp_path: 
 # --------------------------------------------------------------------------------------------
 
 
-@pytest.mark.xfail(strict=True, reason="TUI-11: journal redaction accepts an incident id outside [A-Za-z0-9._-]{1,64}")
 def test_tui11_redaction_refuses_an_incident_id_outside_the_documented_format(tmp_path: Path) -> None:
     """Finding TUI-11. The CLI help says an incident id is "letters, digits, '.', '_' or '-'" and
     ``spill_purge`` enforces it. Correct behaviour: the TUI redaction refuses anything else. Today
