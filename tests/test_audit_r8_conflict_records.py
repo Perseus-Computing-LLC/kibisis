@@ -137,13 +137,25 @@ def test_a_conflict_that_a_later_merge_no_longer_finds_is_journaled_as_closed(tm
         b.close()
 
 
-def test_a_merge_event_marked_redacted_is_not_skipped(tmp_path, mode):
-    """The ``redacted`` column is plain. A merge event flagged with it is not treated as absent: the cursor check
-    and the conflict listing refuse instead of going on without the event."""
+def test_a_merge_event_marked_redacted_before_the_open_refuses_the_open(tmp_path, mode):
+    """The ``redacted`` column is plain and merge events are never redacted. A file whose merge event carries
+    the mark is refused when it is opened (the journal check of protected actions), before any merge."""
     pa, pb = _pair(tmp_path)
     _edit(pa, mode, PA, "UPDATE audit_journal SET redacted = 1 WHERE action = 'vault_merge'")
+    with pytest.raises(VaultIntegrityError, match="protected action is marked redacted"):
+        _open(pa, PA)
+    with pytest.raises(VaultIntegrityError, match="protected action is marked redacted"):
+        _open(pa, PA, read_only=True)
+
+
+def test_a_merge_event_marked_redacted_after_the_open_is_not_skipped(tmp_path, mode):
+    """The same mark set while the vault is open (another writer to the file): the cursor check and the conflict
+    listing refuse instead of going on without the event."""
+    pa, pb = _pair(tmp_path)
     a, b = _diverge_k4(pa, pb)
     try:
+        a._conn.execute("UPDATE audit_journal SET redacted = 1 WHERE action = 'vault_merge'")
+        a._conn.commit()
         with pytest.raises(VaultIntegrityError):
             a.merge_from(b, origin="user", author_id="op")
         with pytest.raises(VaultIntegrityError):
