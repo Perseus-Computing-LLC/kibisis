@@ -371,6 +371,20 @@ class SpillPurgeMixin:
                         matched = True
                 if not matched and needle in (row["category"] or "").casefold():
                     located[content] = None
+            # The merge records hold whole entries too (conflict snapshots, baselines): a string there
+            # that carries the pattern is a value to purge, as in a stored row.
+            for snap in self._merge_record_snapshots(cursor):
+                if not snap:
+                    continue
+                content = str(snap.get("content") or "")
+                key = str(snap.get("key") or "")
+                matched = False
+                for text in (content, key, *string_leaves(snap.get("metadata") or {})):
+                    if text and needle in text.casefold():
+                        located[text] = None
+                        matched = True
+                if not matched and content and needle in str(snap.get("category") or "").casefold():
+                    located[content] = None
         return [v for v in located if v], not_found
 
     def _spill_content_check(self, values: Sequence[str], pattern: Optional[str]) -> Dict[str, int]:
@@ -426,6 +440,10 @@ class SpillPurgeMixin:
                     folded = _fold(cell)
                     if folded and any(n in folded for n in wanted):
                         out[bucket] += 1
+        if needles and self._keyed:
+            # Merge records are sealed, so the cell scan above cannot read them: they are opened and
+            # compared here. A record that cannot be opened counts, since it cannot be shown clean.
+            out["other_tables"] += self._merge_records_holding(self._text_matcher(needles))
         return out
 
     def spill_purge(
@@ -515,6 +533,15 @@ class SpillPurgeMixin:
                         author_id=author_id, content=value, scope="*", origin=origin,
                     )
                     digests.append(val_hash)
+
+                # Each tombstone above removed its value from the merge records by digest. This pass
+                # removes what a digest cannot match (the value inside a longer string, or in a field
+                # the write gate does not compare) and drops records that cannot be opened.
+                sweep = [n for n in {_fold(v) for v in located} | ({_fold(pattern)} if pattern else set()) if n]
+                if sweep:
+                    self._purge_merge_records(
+                        cursor, self._text_matcher(sweep), author_id=author_id, drop_unreadable=True
+                    )
 
                 if redact_journal and (names or digests or pattern is not None):
                     compiled = re.compile(pattern) if pattern is not None else None

@@ -1158,6 +1158,7 @@ class SQLiteMemoryVault(
             except BaseException:
                 self._drop_argus()
                 self._conn.rollback()
+                self._reread_after_rollback()
                 raise
             try:
                 self._conn.commit()
@@ -1168,8 +1169,18 @@ class SQLiteMemoryVault(
                 # must not be left inside it (every later write would nest and never commit).
                 if self._conn.in_transaction:
                     self._conn.rollback()
+                self._reread_after_rollback()
                 raise
             self._flush_argus()
+
+    def _reread_after_rollback(self) -> None:
+        """Read again what this object remembers about the file and a rolled-back transaction may have
+        set. The first journal row of a keyed vault sets ``_journal_anchored``; when that transaction
+        rolls back (a refused write, a dry-run merge) the file is not anchored, and a flag left set
+        made ``verify_audit_chain`` demand a signed head from a journal that never held a row."""
+        if getattr(self, "_keyed", False):
+            with contextlib.suppress(sqlcipher3.Error, TypeError, ValueError):
+                self._journal_anchored = bool(int(self._meta("journal_anchored") or 0))
 
     def _leave_failed_transaction(self) -> None:
         """Roll back a transaction a failed step left open (a statement run outside :meth:`_write_tx`

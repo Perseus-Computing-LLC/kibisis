@@ -401,10 +401,17 @@ class EntryIntegrityMixin:
                     refused += 1
                     continue
                 self._write_sealed(cursor, r, content, encrypt=True)
+            # Merge records written while the vault had no key are plain JSON with nothing to check
+            # them against; they are dropped, not sealed (it owes its own scrub).
+            dropped_records = self._drop_unsealed_merge_records(cursor)
             if rows:
                 self._owe_scrub(cursor)  # the old plaintext is erased by the scrub below, or by the next open
         self.scrub()
-        return {"migrated": len(rows) - refused, "remaining_plaintext": self.encryption_status()["plaintext"]}
+        return {
+            "migrated": len(rows) - refused,
+            "remaining_plaintext": self.encryption_status()["plaintext"],
+            "merge_records_dropped": dropped_records,
+        }
 
     def _sign(self, scope: str, category: str, key: str, content: str) -> str:
         if self._keyed:
