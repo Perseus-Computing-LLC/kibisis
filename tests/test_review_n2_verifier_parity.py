@@ -370,6 +370,23 @@ def test_finding_n2_10_python_verifier_counts_true_and_mixed_lists_as_coverage(e
     assert python_accepts(rows) is False
 
 
+@pytest.mark.parametrize("text,covers", [
+    ('{"redacted_sequences":[-1,18446744073709551616,0,1]}', True),
+    ('{"redacted_sequences":[1,1.0]}', False),
+    ('{"redacted_sequences":[1,1e0]}', False),
+    ('{"redacted_sequences":[1,null]}', False),
+    ('{"redacted_sequences":["x",1.5,-1,null,1]}', False),
+    ('{"redacted_sequences":[1,"1"]}', False),
+])
+def test_pass_n2_11_both_verifiers_read_a_mixed_coverage_list_the_same_way(text, covers):
+    """Added by the audit's integrating pass. One rule in both verifiers: integers that cannot be a
+    sequence are passed over, and one element that is not an integer written as one makes the whole
+    list name nothing."""
+    rows = covered_journal(text=text)
+    assert native_accepts(rows) is covers
+    assert python_accepts(rows) is covers
+
+
 # --- N2-08 (verifier half): an exception instead of a verdict ------------------------------------------------
 
 
@@ -403,7 +420,6 @@ def test_pass_control_n2_11_python_refuses_what_the_crate_takes():
     assert python_accepts(chain([v3row, v3row]), floor=4) is False
 
 
-@pytest.mark.xfail(strict=True, reason="N2-11")
 @pytest.mark.parametrize("meta", [{"x": {"redacted_sequences": [1]}},
                                   {"cause": {"redacted_sequences": [1]}, "redacted_sequences": []}])
 def test_finding_n2_11_crate_takes_redacted_sequences_from_a_nested_object(meta):
@@ -414,7 +430,6 @@ def test_finding_n2_11_crate_takes_redacted_sequences_from_a_nested_object(meta)
     assert native_accepts(covered_journal(meta)) is False
 
 
-@pytest.mark.xfail(strict=True, reason="N2-11")
 @pytest.mark.parametrize("text", ['{"redacted_sequences":[+1]}', '{"redacted_sequences":[01]}',
                                   'x"redacted_sequences":[1]', '{"redacted_sequences":[1],"redacted_sequences":[]}'])
 def test_finding_n2_11_crate_takes_coverage_from_text_that_is_not_canonical_json(text):
@@ -424,7 +439,6 @@ def test_finding_n2_11_crate_takes_coverage_from_text_that_is_not_canonical_json
     assert native_accepts(covered_journal(text=text)) is False
 
 
-@pytest.mark.xfail(strict=True, reason="N2-11")
 def test_finding_n2_11_crate_verifier_has_no_format_floor():
     """N2-11 (Informational, parity): ``verify_chain`` takes no floor, so a journal a floor-4 vault refuses
     (format 3 rows only, or a format 3 row after a format 4 row) is accepted by the crate. Correct: the Rust
@@ -462,7 +476,6 @@ def test_pass_control_n2_15_a_floor4_vault_refuses_any_legacy_row():
     assert python_accepts(chain([v4row, v3row]), floor=4) is False
 
 
-@pytest.mark.xfail(strict=True, reason="N2-15")
 def test_finding_n2_15_a_format3_row_after_a_format4_row_is_accepted_under_a_legacy_floor():
     """N2-15 (Low): an upgraded vault keeps ``journal_format_floor`` at 1-3 for good, and neither verifier
     requires formats to be non-decreasing, so format 3 rows appended AFTER format 4 rows (an older release

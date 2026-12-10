@@ -394,6 +394,9 @@ pub enum ChainError {
     Sequence { index: usize, sequence: u64 },
     /// A row this crate cannot recompute (only formats 3 and 4 are supported).
     UnsupportedFormat { sequence: u64, format: u8 },
+    /// A format 3 row comes after a format 4 row. A journal only moves to the newer format, so a
+    /// row in the older one after it was appended by something that cannot write format 4.
+    FormatOrder { sequence: u64, format: u8 },
     /// A row's `prev_hash` is not the previous row's `event_hash`.
     BrokenLink { sequence: u64 },
     /// A row's recorded `event_hash` is not the hash of its fields: the row was edited.
@@ -430,6 +433,9 @@ impl fmt::Display for ChainError {
         match self {
             ChainError::Sequence { index, sequence } => {
                 write!(f, "row {index} has sequence {sequence}, expected {}", index + 1)
+            }
+            ChainError::FormatOrder { sequence, format } => {
+                write!(f, "row {sequence} is format {format} after a format 4 row")
             }
             ChainError::UnsupportedFormat { sequence, format } => {
                 write!(f, "row {sequence} has journal format {format}; this crate verifies formats 3 and 4")
@@ -484,6 +490,13 @@ fn constant_time_eq(a: &str, b: &str) -> bool {
 
 /// Deepest nesting `top_level_u64_array` follows before it calls the text unreadable.
 const JSON_MAX_DEPTH: usize = 64;
+
+/// What a JSON number is to the coverage list (see `JsonReader::number`).
+enum JsonNumber {
+    Sequence(u64),
+    OtherInteger,
+    NotInteger,
+}
 
 /// A strict reader for the one thing the verifier takes out of `metadata_json`: the integer list
 /// under a top-level key. The crate has no dependencies, so this is a small JSON reader of its own.
@@ -569,9 +582,11 @@ impl<'a> JsonReader<'a> {
         }
     }
 
-    /// A number by the JSON grammar. `Some(Some(n))` when it is a non-negative integer that fits
-    /// `u64` and is written as one (no fraction, no exponent); `Some(None)` for any other number.
-    fn number(&mut self) -> Option<Option<u64>> {
+    /// A number by the JSON grammar: [`JsonNumber::Sequence`] when it is a non-negative integer that
+    /// fits `u64` and is written as one (no fraction, no exponent), [`JsonNumber::OtherInteger`] for
+    /// an integer that cannot be a sequence (negative, or too large), [`JsonNumber::NotInteger`] for
+    /// a number written with a fraction or an exponent.
+    fn number(&mut self) -> Option<JsonNumber> {
         let start = self.pos;
         let negative = self.eat(b'-').is_some();
         let digits_start = self.pos;
@@ -607,11 +622,17 @@ impl<'a> JsonReader<'a> {
                 return None;
             }
         }
-        if !integer || negative {
-            return Some(None);
+        if !integer {
+            return Some(JsonNumber::NotInteger);
+        }
+        if negative {
+            return Some(JsonNumber::OtherInteger);
         }
         let text = std::str::from_utf8(&self.bytes[start..self.pos]).ok()?;
-        Some(text.parse::<u64>().ok())
+        Some(match text.parse::<u64>() {
+            Ok(n) => JsonNumber::Sequence(n),
+            Err(_) => JsonNumber::OtherInteger,
+        })
     }
 
     fn literal(&mut self, word: &[u8]) -> Option<()> {
@@ -672,8 +693,10 @@ impl<'a> JsonReader<'a> {
         }
     }
 
-    /// The value under the wanted key when it is an array: its elements that are integers written
-    /// as integers. `Some(None)` when the value is well formed but not an array.
+    /// The value under the wanted key when it is an array of integers written as integers: those
+    /// that can be a sequence. An array holding anything else (a fraction, `true`, text, a nested
+    /// array) is read to its end and names nothing, as in the Python verifier. `Some(None)` when
+    /// the value is well formed but not an array.
     fn u64_array_or_skip(&mut self) -> Option<Option<Vec<u64>>> {
         self.skip_ws();
         if self.bytes.get(self.pos) != Some(&b'[') {
@@ -682,6 +705,7 @@ impl<'a> JsonReader<'a> {
         }
         self.pos += 1;
         let mut out = Vec::new();
+        let mut all_integers = true;
         self.skip_ws();
         if self.eat(b']').is_some() {
             return Some(Some(out));
@@ -690,17 +714,23 @@ impl<'a> JsonReader<'a> {
             self.skip_ws();
             let first = *self.bytes.get(self.pos)?;
             if first == b'-' || first.is_ascii_digit() {
-                if let Some(v) = self.number()? {
-                    out.push(v);
+                match self.number()? {
+                    JsonNumber::Sequence(v) => out.push(v),
+                    JsonNumber::OtherInteger => {}
+                    JsonNumber::NotInteger => all_integers = false,
                 }
             } else {
                 self.skip_value(2)?;
+                all_integers = false;
             }
             self.skip_ws();
             if self.eat(b',').is_some() {
                 continue;
             }
             self.eat(b']')?;
+            if !all_integers {
+                out.clear();
+            }
             return Some(Some(out));
         }
     }
@@ -711,8 +741,9 @@ impl<'a> JsonReader<'a> {
 /// Empty when the text is not one JSON object, when the key is absent, or when its value is not an
 /// array: the caller then has no coverage for any row, which is the refusing side. Only a key of
 /// the outermost object counts (a list inside a nested object or inside a string is not read), the
-/// last of two equal keys wins, and an element counts only when it is written as an integer. These
-/// are the rules of the Python verifier, which reads the same field with a JSON parser.
+/// last of two equal keys wins, and the array counts only when every element is an integer written
+/// as one (one `true`, fraction, text or nested array and the whole list names nothing). These are
+/// the rules of the Python verifier, which reads the same field with a JSON parser.
 fn top_level_u64_array(metadata_json: &str, field_name: &str) -> Vec<u64> {
     let mut reader = JsonReader {
         bytes: metadata_json.as_bytes(),
@@ -758,8 +789,9 @@ fn top_level_u64_array(metadata_json: &str, field_name: &str) -> Vec<u64> {
 /// Verify every link and hash in `events`, then the signed head.
 ///
 /// Rows must be in order with sequences `1..=n`. Supports format 3 and format 4 rows (including
-/// redacted format 4 rows covered by a later `journal_redaction` event). With a head, its MAC must
-/// verify under `signing_key` and it must name the last row.
+/// redacted format 4 rows covered by a later `journal_redaction` event); a format 3 row after a
+/// format 4 row is refused. With a head, its MAC must verify under `signing_key` and it must name
+/// the last row.
 pub fn verify_chain(
     events: &[AuditEvent],
     head: Option<&JournalHead>,
@@ -778,6 +810,7 @@ pub fn verify_chain_with(
 ) -> Result<(), ChainError> {
     let mut expected_prev = GENESIS_HASH;
     let mut redacted_v4_pending: BTreeSet<u64> = BTreeSet::new();
+    let mut seen_format_4 = false;
 
     for (index, ev) in events.iter().enumerate() {
         if ev.sequence != (index as u64) + 1 {
@@ -793,6 +826,12 @@ pub fn verify_chain_with(
         }
         match ev.format {
             3 => {
+                if seen_format_4 {
+                    return Err(ChainError::FormatOrder {
+                        sequence: ev.sequence,
+                        format: ev.format,
+                    });
+                }
                 if ev.redacted {
                     return Err(ChainError::UnsupportedFormat {
                         sequence: ev.sequence,
@@ -806,6 +845,7 @@ pub fn verify_chain_with(
                 }
             }
             4 => {
+                seen_format_4 = true;
                 let (Some(loc), Some(val), Some(meta)) = (
                     ev.locator_commitment.as_deref(),
                     ev.value_commitment.as_deref(),

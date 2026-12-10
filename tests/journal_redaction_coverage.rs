@@ -112,7 +112,8 @@ fn a_top_level_list_naming_the_row_covers_it() {
         r#"{ "redacted_sequences" : [ 1 , 7 ] }"#,
         r#"{"redacted_sequences":[],"redacted_sequences":[1]}"#,
         r#"{"redacted_sequences":[1]}"#,
-        r#"{"a":{"b":[{"c":"]}"}]},"redacted_sequences":["x",1.5,-1,null,1]}"#,
+        // integers that cannot be a sequence are passed over; the list still counts
+        r#"{"a":{"b":[{"c":"]}"}]},"redacted_sequences":[-1,18446744073709551616,0,1]}"#,
     ] {
         assert_eq!(verdict(text), Ok(()), "{text}");
     }
@@ -135,6 +136,12 @@ fn a_list_that_is_not_under_the_top_level_key_covers_nothing() {
         r#"{"redacted_sequences":[1.0]}"#,
         r#"{"redacted_sequences":["1"]}"#,
         r#"{"redacted_sequences":[[1]]}"#,
+        // one element that is not an integer written as one and the whole list names nothing
+        r#"{"redacted_sequences":["x",1.5,-1,null,1]}"#,
+        r#"{"redacted_sequences":[true]}"#,
+        r#"{"redacted_sequences":[[1],1]}"#,
+        r#"{"redacted_sequences":[1,1e0]}"#,
+        r#"{"redacted_sequences":[1,null]}"#,
         // a sequence that is not below the event's own
         r#"{"redacted_sequences":[2]}"#,
         r#"{}"#,
@@ -180,5 +187,38 @@ fn metadata_nested_past_the_limit_covers_nothing_and_does_not_overflow_the_stack
     assert_eq!(
         verdict(&deep),
         Err(ChainError::UnrecordedRedaction { sequence: 1 })
+    );
+}
+
+#[test]
+fn a_format_3_row_after_a_format_4_row_is_refused() {
+    // The order check comes before the row's own hash, so the appended row needs no valid hash.
+    let (mut rows, _) = journal(r#"{"redacted_sequences":[1]}"#);
+    let prev = rows[1].event_hash.clone();
+    rows.push(AuditEvent {
+        sequence: 3,
+        timestamp: T0 + 2,
+        action: "put".into(),
+        category: "c".into(),
+        key: "k".into(),
+        scope: "default".into(),
+        value_sha256: "d3".into(),
+        prev_hash: prev,
+        event_hash: "0".repeat(64),
+        author_id: Some("op".into()),
+        metadata_json: Some("{}".into()),
+        format: 3,
+        commitment_salt: None,
+        locator_commitment: None,
+        value_commitment: None,
+        meta_commitment: None,
+        redacted: false,
+    });
+    assert_eq!(
+        verify_chain_with(&rows, None, KEY, false),
+        Err(ChainError::FormatOrder {
+            sequence: 3,
+            format: 3
+        })
     );
 }
