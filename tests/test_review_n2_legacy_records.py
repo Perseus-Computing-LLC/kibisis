@@ -294,6 +294,8 @@ def test_pass_a_second_redaction_does_not_replace_a_signed_record(tmp_path, keys
 
 RESIDUAL_EDITS = {
     "action": "UPDATE audit_journal SET action = 'tombstone_lifted' WHERE sequence = 2",
+    # An action that is not protected: the open check lets it through, so only what binds the row refuses it.
+    "action_unprotected": "UPDATE audit_journal SET action = 'forget' WHERE sequence = 2",
     "scope": "UPDATE audit_journal SET scope = 'elsewhere' WHERE sequence = 2",
     "timestamp": "UPDATE audit_journal SET timestamp = 1.0 WHERE sequence = 2",
     "author_id": "UPDATE audit_journal SET author_id = 'mallory' WHERE sequence = 2",
@@ -377,17 +379,23 @@ def test_finding_n2_07_a_cosigned_record_with_its_signature_stripped_verifies_by
     assert _verify(p)[0] is False
 
 
-def test_finding_n2_07_no_shipped_caller_hands_the_public_key_to_the_verifier():
+def test_finding_n2_07_no_shipped_caller_hands_the_public_key_to_the_verifier(tmp_path, keys, monkeypatch):
     """N2-07 (Medium): the CLI can WRITE the co-signature (``--redaction-key``) but no module of the package
     other than ``_vault_audit.py`` mentions ``redaction_pubkey``: ``verify``, ``health``, the TUI and the MCP
     server never check it. Correct: some shipped verification path takes the public key. xfail(strict)
     (convention: module docstring)."""
-    package = Path(kibisis.__file__).parent
-    users = [f.name for f in package.rglob("*.py")
-             if f.name != "_vault_audit.py" and "redaction_pubkey" in f.read_text(encoding="utf-8")]
-    writers = [f.name for f in package.rglob("*.py") if "--redaction-key" in f.read_text(encoding="utf-8")]
-    assert writers  # control inside the test: the signing option exists
-    assert users
+    # Asked of the shipped command, not of the package's text: a constant named redaction_pubkey_pin
+    # elsewhere would satisfy a search for the word (second-pass review, T2-10).
+    from kibisis import __main__ as cli
+
+    p = tmp_path / "v.sqlite"
+    _redacted_legacy(p, keys, passphrase=None)  # the command opens it under KIBISIS_ALLOW_PLAINTEXT
+    right, wrong = tmp_path / "right.pem", tmp_path / "wrong.pem"
+    right.write_bytes(_pem_pub(keys["p384"]))
+    wrong.write_bytes(_pem_pub(keys["p384b"]))
+    monkeypatch.setenv("KIBISIS_ALLOW_PLAINTEXT", "1")
+    assert cli.main(["verify", "--db", str(p), "--redaction-pubkey", str(right)]) == 0
+    assert cli.main(["verify", "--db", str(p), "--redaction-pubkey", str(wrong)]) == 1
 
 
 def _path_key(db_path):
@@ -537,7 +545,9 @@ def _both(rows, redactions=None):
         sequence=r["sequence"], timestamp=r["timestamp"], action=r["action"], category=r["category"], key=r["key"],
         scope=r["scope"], value_sha256=r["value_sha256"], prev_hash=r["prev_hash"], event_hash=r["event_hash"],
         author_id=r["author_id"], metadata=json.loads(r["metadata_json"]), format=r["format"],
-        redacted=bool(r["redacted"]))) for r in rows) and verifier.finish(head)
+        redacted=bool(r["redacted"]), commitment_salt=r["commitment_salt"],
+        locator_commitment=r["locator_commitment"], value_commitment=r["value_commitment"],
+        meta_commitment=r["meta_commitment"])) for r in rows) and verifier.finish(head)
     return native, bool(python)
 
 
@@ -546,18 +556,47 @@ def test_pass_control_n2_11_both_verifiers_take_a_clear_format3_journal():
     assert _both(_v3_journal()) == (True, True)
 
 
-@pytest.mark.xfail(strict=True, reason="N2-11")
-def test_finding_n2_11_the_crate_cannot_verify_a_journal_with_a_redacted_legacy_row():
-    """N2-11 (Informational, parity): ``verify_chain`` in the crate has no notion of ``audit_redactions``; a
-    redacted format 3 row is ``UnsupportedFormat`` (``src/journal.rs:548-553``), while ``ChainVerifier`` accepts
-    it with a valid record. A vault that used the legacy path can only be verified by the Python verifier.
-    Correct: both agree. xfail(strict) (convention: module docstring)."""
+def _v3_journal_with_a_redacted_row():
+    """Two format 3 rows as the vault now leaves them after redacting row 1: the row blanked, a format 4
+    ``journal_redaction`` event that lists it (the vault writes that event in format 4, and only a format 4
+    event counts as cover), and a version 2 redaction record."""
     rows = _v3_journal()
     original = rows[0]["event_hash"]
     rows[0].update(category="", key="", value_sha256="", metadata_json="{}", redacted=1)
+    meta = A._canonical_metadata_json(
+        {"incident_id": "INC", "cause": "manual_redaction", "redacted_sequences": [1], "legacy_sequences": [1]})
+    ts, prev = float(1765000003), rows[-1]["event_hash"]
+    salt = "5a" * 32  # fixed test salt
+    loc_c = A._locator_commitment_v4(salt, "_audit", "_redaction", "INC")
+    val_c = A._value_commitment_v4(salt, "")
+    meta_c = A._meta_commitment_v4(salt, meta)
+    event_hash = A._event_hash_v4(3, ts, "journal_redaction", "_audit", loc_c, val_c, prev, "op", meta_c)
+    rows.append(dict(sequence=3, timestamp=ts, action="journal_redaction", category="_redaction", key="INC",
+                     scope="_audit", value_sha256="", prev_hash=prev, event_hash=event_hash, author_id="op",
+                     metadata_json=meta, format=4, commitment_salt=salt, locator_commitment=loc_c,
+                     value_commitment=val_c, meta_commitment=meta_c, redacted=0))
+    payload = A._redaction_payload_v2(
+        1, 3, original, "INC", "op", row_action=rows[0]["action"], row_scope=rows[0]["scope"],
+        row_timestamp=rows[0]["timestamp"], row_author_id=rows[0]["author_id"], redacted_at=1.0)
     record = {"sequence": 1, "original_format": 3, "original_event_hash": original, "incident_id": "INC",
-              "author_id": "op", "redacted_at": 1.0, "hmac_mac": N.redaction_mac_v1(KEY, 1, 3, original, "INC", "op"),
+              "author_id": "op", "redacted_at": 1.0, "hmac_mac": A._redaction_mac_v2(KEY, payload),
               "sig_scheme": None, "signature": None}
-    native, python = _both(rows, {1: record})
-    assert python is True  # control inside the test
+    return rows, {1: record}
+
+
+def test_pass_control_n2_11_python_takes_the_journal_with_a_redacted_legacy_row():
+    """Control for the test below: the Python verifier accepts this journal, so the test below fails on the
+    crate's verdict and on nothing else."""
+    rows, records = _v3_journal_with_a_redacted_row()
+    assert _both(rows, records)[1] is True
+
+
+@pytest.mark.xfail(strict=True, reason="N2-11")
+def test_finding_n2_11_the_crate_cannot_verify_a_journal_with_a_redacted_legacy_row():
+    """N2-11 (Informational, parity, open): ``verify_chain`` in the crate has no notion of
+    ``audit_redactions``; a redacted format 3 row is ``UnsupportedFormat``, while ``ChainVerifier`` accepts it
+    with a valid record. A vault that used the legacy path can only be verified by the Python verifier.
+    Correct: both agree. xfail(strict) (convention: module docstring)."""
+    rows, records = _v3_journal_with_a_redacted_row()
+    native, python = _both(rows, records)
     assert native == python

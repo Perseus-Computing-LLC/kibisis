@@ -439,11 +439,19 @@ def test_finding_n2_11_crate_takes_coverage_from_text_that_is_not_canonical_json
     assert native_accepts(covered_journal(text=text)) is False
 
 
+def test_pass_n2_15_crate_refuses_a_format_3_row_after_a_format_4_row():
+    """The half of the old floor test that was repaired (N2-15 rule in the crate): a format 3 row after a
+    format 4 row is refused."""
+    assert native_accepts(chain([v4row, v3row])) is False
+
+
+@pytest.mark.xfail(strict=True, reason="N2-11")
 def test_finding_n2_11_crate_verifier_has_no_format_floor():
-    """N2-11 (Informational, parity): ``verify_chain`` takes no floor, so a journal a floor-4 vault refuses
-    (format 3 rows only, or a format 3 row after a format 4 row) is accepted by the crate. Correct: the Rust
-    verifier can be told the floor and refuses. xfail(strict) (convention: module docstring)."""
-    assert native_accepts(chain([v3row, v3row])) is False or native_accepts(chain([v4row, v3row])) is False
+    """N2-11 (Informational, parity, open): ``verify_chain`` takes no floor, so a journal of format 3 rows
+    only, which a floor-4 vault refuses, is accepted by the crate. Correct: the Rust verifier can be told
+    the floor and refuses. Needs a change to the crate's interface and the binding.
+    xfail(strict) (convention: module docstring)."""
+    assert native_accepts(chain([v3row, v3row])) is False
 
 
 def test_pass_control_n2_11_whole_second_rows_are_taken_by_the_binding():

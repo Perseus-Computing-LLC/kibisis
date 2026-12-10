@@ -295,14 +295,10 @@ def test_side01_vault_id_stored_as_blob_must_not_change_the_identity(tmp_path, m
     base, vid = _keyed(tmp_path)
     clone = _copy(base, tmp_path / "clone.sqlite")
     _edit(clone, mode, "UPDATE vault_meta SET value = CAST(value AS BLOB) WHERE key = 'vault_id'")
-    try:
-        c = _open(clone)
-    except VaultIntegrityError:
-        return  # refused: also correct
-    try:
-        assert c.vault_id == vid
-    finally:
-        c.close()
+    del vid
+    # Decided by the repair: the open refuses the file, for this reason and no other.
+    with pytest.raises(VaultIntegrityError, match="vault_id is not the text of a UUID"):
+        _open(clone)
 
 
 def test_side01_raw_clone_with_blob_vault_id_must_not_merge_with_its_original(tmp_path, mode):
@@ -539,25 +535,10 @@ def test_side14_vault_meta_without_primary_key_must_not_freeze_the_high_water_ma
     assert _rows(path, mode, "SELECT count(*), count(DISTINCT key) FROM vault_meta")[0][0:1] == \
         _rows(path, mode, "SELECT count(DISTINCT key) FROM vault_meta")[0]  # control
     _drop_meta_primary_key(path, mode)
-    try:
-        v = _open(path)
-    except VaultIntegrityError:
-        return  # refused at open: correct
-    try:
-        for i in range(3):
-            v.remember("doc", f"x{i}", f"more {i}", origin="user", author_id="op")
-    finally:
-        v.close()
-    conn = _raw(path, mode)
-    conn.execute("DELETE FROM audit_journal WHERE sequence > ?", (old_max,))
-    conn.execute("DELETE FROM audit_head")
-    conn.execute(
-        "INSERT INTO audit_head (%s) VALUES (%s)" % (", ".join(cols), ", ".join("?" for _ in cols)), tuple(old_head)
-    )
-    conn.commit()
-    conn.close()
-    with pytest.raises(VaultIntegrityError):
-        _append_is_accepted(path)
+    del old_max, cols, old_head
+    # Decided by the repair: the open refuses the file, for this reason and no other.
+    with pytest.raises(VaultIntegrityError, match="vault_meta has no PRIMARY KEY"):
+        _open(path)
 
 
 # ---------------------------------------------------------------------------------------------------------

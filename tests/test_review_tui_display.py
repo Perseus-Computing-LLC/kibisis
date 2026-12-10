@@ -526,12 +526,13 @@ def test_tui20_tui_offers_tombstone_lift_and_spill_purge(tmp_path: Path, monkeyp
         vault.close()
 
 
-@pytest.mark.xfail(strict=True, reason="TUI-20: the Review Queue shows neither the author nor the quorum progress of a candidate")
+@pytest.mark.xfail(strict=True, reason="TUI-20: the Review Queue does not show the author of a candidate")
 def test_tui20_review_queue_shows_author_and_quorum_progress(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Finding TUI-20, provenance part. Design 5.1 item 1: "view full content + provenance (origin,
     author_id, proposed supersession, quorum progress 1/2)". Correct behaviour: after one of two
-    attestations the Review Queue shows the author ``agent-7`` and ``1/2``. Today it shows the
-    origin only. (Convention: module docstring.)"""
+    attestations the Review Queue shows the author ``agent-7`` and ``1/2``. Today the status line
+    after a verdict says ``1/2``, and the queue shows the origin but not the author, which is the
+    open half. (Convention: module docstring.)"""
     vault = SQLiteMemoryVault(str(tmp_path / "v.sqlite"), passphrase=PASS_A, auto_gate=False, verification_quorum=2)
     try:
         vault.remember("note", "plain", "text", origin="model", author_id="agent-7")

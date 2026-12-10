@@ -583,7 +583,7 @@ def test_status_after_one_review_of_two_names_the_progress_and_the_state(tmp_pat
         vault.remember("note", "c1", "text one", origin="model", author_id="agent")
         ctrl = TuiController(vault, author_id="op")
         assert ctrl.admit_selected_candidate() is True
-        assert ctrl.status_message == "Review recorded for default/note:c1: 1 of 2, still candidate."
+        assert ctrl.status_message == "Review recorded for default/note:c1: 1/2, still candidate."
         assert vault.get("note", "c1").epistemic_state == EpistemicState.CANDIDATE
     finally:
         vault.close()

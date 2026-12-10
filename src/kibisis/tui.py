@@ -572,7 +572,7 @@ class TuiController:
         else:
             pending = (getattr(entity, "metadata", None) or {}).get("verification_pending") or {}
             have, need = pending.get("have"), pending.get("need")
-            progress = f"{have} of {need}, " if have is not None and need is not None else ""
+            progress = f"{have}/{need}, " if have is not None and need is not None else ""
             self.status_message = f"Review recorded for {label}: {progress}still {getattr(state, 'value', state)}."
         return True
 

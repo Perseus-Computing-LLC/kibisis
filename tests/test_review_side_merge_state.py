@@ -213,12 +213,10 @@ def test_side04_plaintext_baseline_must_not_be_accepted_by_a_keyed_vault(tmp_pat
     _edit(pa, mode, PA, "UPDATE merge_peers SET baseline_envelope_json = ? WHERE peer_vault_id = ?", (forged, peer_id))
     a, b = _open(pa, PA), _open(pb, PB)
     try:
-        try:
-            summary = _merge(a, b)
-        except (VaultIntegrityError, ValueError):
-            return
-        assert summary["conflicts_opened"] == 1
-        assert _content(a, "k4") == "k4-A-edit"
+        # Decided by the repair: the merge refuses the baseline, for this reason and no other.
+        with pytest.raises(VaultIntegrityError, match="baseline record does not open under this vault's key"):
+            _merge(a, b)
+        assert _content(a, "k4") == "k4-A-edit"  # and the local edit is still there
     finally:
         a.close()
         b.close()
@@ -268,11 +266,11 @@ def test_side05_planted_conflict_snapshot_must_not_be_written_by_take_peer(tmp_p
     _edit(pa, mode, PA, "UPDATE merge_conflicts SET peer_envelope_json = ? WHERE conflict_id = ?", (PLANTED, cid))
     a = _open(pa, PA)
     try:
-        try:
+        # Decided by the repair: listing and resolving both refuse the record, for this reason.
+        with pytest.raises(VaultIntegrityError, match="record does not open under this vault's key"):
             a.list_merge_conflicts()
+        with pytest.raises(VaultIntegrityError, match="record does not open under this vault's key"):
             a.resolve_merge_conflict(cid, decision="take_peer", author_id="op", origin="user")
-        except (VaultIntegrityError, ValueError):
-            return
         assert _entry(a, "admin", scope="other", category="policy") is None
     finally:
         a.close()
@@ -292,12 +290,12 @@ def test_side05_fabricated_conflict_row_must_not_be_listed_or_resolved(tmp_path,
     )
     a = _open(pa, PA)
     try:
-        try:
-            listed = [c["conflict_id"] for c in a.list_merge_conflicts()]
+        # Decided by the repair: listing and resolving both refuse the row, for this reason.
+        with pytest.raises(VaultIntegrityError, match="not opened by a journaled merge"):
+            a.list_merge_conflicts()
+        with pytest.raises((VaultIntegrityError, ValueError)) as refused:
             a.resolve_merge_conflict("fab-1", decision="take_peer", author_id="op", origin="user")
-        except (VaultIntegrityError, ValueError):
-            return
-        assert "fab-1" not in listed
+        assert "journal" in str(refused.value)
         assert _entry(a, "admin", scope="other", category="policy") is None
     finally:
         a.close()
@@ -411,12 +409,10 @@ def test_side08_peer_rolled_back_below_the_recorded_cursor_must_be_refused(tmp_p
     a = _open(pa, PA)
     try:
         assert stale._conn.execute("SELECT sequence FROM audit_head").fetchone()[0] < cursor  # control
-        try:
-            summary = _merge(a, stale)
-        except (VaultIntegrityError, ValueError):
-            return
+        # Decided by the repair: the merge refuses the older copy, for this reason and no other.
+        with pytest.raises(ValueError, match="is an older copy than the one merged last"):
+            _merge(a, stale)
         assert _content(a, "k2") == "k2-B-newer"
-        assert summary["applied_count"] == 0
     finally:
         a.close()
         stale.close()
@@ -441,11 +437,9 @@ def test_side09_removed_open_conflict_is_reported(tmp_path, mode, edit):
     _edit(pa, mode, PA, sql)
     a = _open(pa, PA)
     try:
-        try:
-            listed = [c["conflict_id"] for c in a.list_merge_conflicts()]
-        except (VaultIntegrityError, ValueError):
-            return
-        assert listed == [cid] or not a.verify_audit_chain()
+        # Decided by the repair: listing refuses, for this reason and no other.
+        with pytest.raises(VaultIntegrityError, match="missing or marked closed"):
+            a.list_merge_conflicts()
     finally:
         a.close()
 
