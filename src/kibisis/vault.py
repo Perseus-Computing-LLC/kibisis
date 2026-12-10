@@ -934,6 +934,9 @@ class SQLiteMemoryVault(
                     row = self._conn.execute("PRAGMA cipher_version;").fetchone()
                     self._sqlcipher_active = bool(row and row[0])
                 except Exception as e:
+                    refusal = self._side_files_refusal(e)
+                    if refusal is not None:
+                        raise refusal from e  # not a key failure: the first read could not start
                     raise ValueError("Failed to authenticate or decrypt vault database with provided passphrase") from e
             self._conn.execute("PRAGMA foreign_keys = ON")
             if self._cache_mb is not None:
@@ -1006,9 +1009,141 @@ class SQLiteMemoryVault(
             # Adopt (or refuse) the stored quorum exactly as a writable open would; a read-only open never
             # stores one. After the meta MAC check, since the stored quorum is one of the values it covers.
             self._persist_verification_quorum()
+        except sqlcipher3.OperationalError as e:
+            # The first read of a file opened without a passphrase (or kept as plain SQLite) is not in
+            # the key check above; the same cause gets the same words there.
+            self._conn.close()
+            refusal = self._side_files_refusal(e)
+            if refusal is not None:
+                raise refusal from e
+            raise
         except BaseException:
             self._conn.close()
             raise
+
+    def _side_files_refusal(self, error: BaseException) -> Optional[ValueError]:
+        """The refusal for a read-only open that SQLite could not start, or ``None`` for any other error.
+
+        A vault in WAL mode is read through its ``-wal`` and ``-shm`` files, and SQLite creates them at
+        the first read even on a ``mode=ro`` connection. Where it cannot (a directory this account
+        cannot write to, a read-only file system, side files this account cannot open) the first
+        statement fails with ``attempt to write a readonly database`` or ``unable to open database
+        file``. That is not a key failure: a wrong key fails with ``file is not a database``.
+
+        ``None`` also when neither cause is found (the directory can be written to and no side file
+        is closed to this account): the error then keeps the meaning the caller gives it."""
+        if not isinstance(error, sqlcipher3.OperationalError):
+            return None
+        text = str(error).lower()
+        if "readonly database" not in text and "unable to open database file" not in text:
+            return None
+        path = os.path.abspath(self.db_path)
+        directory = os.path.dirname(path)
+        if not os.access(directory, os.W_OK):
+            why = f"this account cannot write to the directory {directory}"
+        else:
+            closed = [
+                side for side in (path + "-wal", path + "-shm")
+                if os.path.exists(side) and not os.access(side, os.R_OK | os.W_OK)
+            ]
+            if not closed:
+                return None
+            why = "this account cannot open " + " or ".join(closed) + " for reading and writing"
+        return ValueError(
+            f"{self.db_path} cannot be read here: SQLite reads a vault file in WAL mode through its -wal "
+            f"and -shm files, and it cannot create or open them beside the vault ({why}). Read the vault "
+            "from a directory this account can write to, or read a copy of it."
+        )
+
+    def journal_rows_named(self, sequences: Sequence[int]) -> Dict[int, bool]:
+        """Which of the journal sequence numbers in ``sequences`` name a row: a mapping from each one
+        that does to whether that row is already redacted. A number that names no row (zero and
+        negative numbers included) is left out. Reads only; works on a read-only handle."""
+        wanted = sorted({int(s) for s in sequences})
+        found: Dict[int, bool] = {}
+        with self._op_lock:
+            redacted = self._journal_redacted_sql()
+            for start in range(0, len(wanted), 500):
+                chunk = wanted[start:start + 500]
+                marks = ",".join("?" for _ in chunk)
+                for row in self._conn.execute(
+                    f"SELECT sequence, {redacted} FROM audit_journal WHERE sequence IN ({marks})", chunk
+                ).fetchall():
+                    found[int(row[0])] = bool(int(row[1] or 0))
+        return found
+
+    #: Tables every writable open creates when the file lacks them (``_init_schema``).
+    _SCHEMA_TABLES = (
+        "entities", "entities_fts", "rejected_value_tombstones", "vault_meta", "audit_journal",
+        "audit_redactions", "audit_head", "merge_peers", "merge_conflicts",
+    )
+    #: Columns ``_init_schema`` adds to a table an older release created without them.
+    _SCHEMA_COLUMNS = (
+        ("entities", (
+            "is_encrypted", "encrypted_envelope_json", "scope", "epistemic_state", "valid_from", "valid_until",
+            "tenant_sig", "supersedes", "superseded_by", "origin", "source_ref", "confidence",
+        )),
+        ("rejected_value_tombstones", ("canonical_sha256", "scope", "sealed_digests", "origin_class", "tombstone_mac")),
+        ("audit_journal", (
+            "format", "commitment_salt", "locator_commitment", "value_commitment", "meta_commitment", "redacted",
+        )),
+    )
+
+    def upgrade_pending(self) -> List[str]:
+        """What the first writable open would add to this file's schema or ``vault_meta`` rows: a list
+        of short reasons, empty when a writable open would leave both as they are.
+
+        Reads only, so it answers on a read-only handle, which is where the question matters: a
+        command that promises to write nothing (``merge --dry-run``) asks it before it opens the file
+        writable. The list follows what the writable open does: the tables and columns
+        ``_init_schema`` adds to a file an older release wrote, and for a keyed vault the identity
+        (``vault_id``) and the entry search index its first writable open builds. It does not report
+        the journal mode: a file in rollback mode is switched to WAL by a writable open, which changes
+        the file header and neither the schema nor a ``vault_meta`` row. (A keyed vault below the
+        current integrity format is refused by the read-only open itself, with its own text.)"""
+        reasons: List[str] = []
+        with self._op_lock:
+            tables = {
+                str(r[0]) for r in self._conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()
+            }
+            for table in self._SCHEMA_TABLES:
+                if table not in tables:
+                    reasons.append(f"table {table} is missing")
+            for table, wanted in self._SCHEMA_COLUMNS:
+                if table not in tables:
+                    continue
+                present = {str(r[1]) for r in self._conn.execute(f"PRAGMA table_info({table})").fetchall()}
+                for column in wanted:
+                    if column not in present:
+                        reasons.append(f"column {table}.{column} is missing")
+            if "vault_meta" not in tables:
+                return reasons
+            if getattr(self, "_keyed", False):
+                if not self._has_meta_key("vault_id"):
+                    reasons.append("vault_meta has no vault_id")
+                if getattr(self, "_sqlcipher_active", False):
+                    # A SQLCipher vault's first writable open builds the entry search index, where the
+                    # SQLite library has the kind of table it needs (3.43 and later).
+                    current = self._meta("search_index_format")
+                    library = tuple(getattr(sqlcipher3, "sqlite_version_info", (3, 43)))
+                    if (current is None or int(current) != SEARCH_INDEX_FORMAT) and library >= (3, 43):
+                        reasons.append(
+                            "vault_meta has no search_index_format" if current is None
+                            else "vault_meta search_index_format is not the current one"
+                        )
+                elif _sqlcipher_available():
+                    # A keyed vault kept in a plain SQLite file: the writable open converts the file.
+                    if self.db_path != ":memory:" and getattr(self, "read_only", False):
+                        reasons.append("the file is plain SQLite and a writable open converts it to SQLCipher")
+                else:
+                    # Without SQLCipher the first writable open builds the keyed term index instead.
+                    current = self._meta("term_index_format")
+                    if current is None or int(current) != TERM_INDEX_FORMAT:
+                        reasons.append(
+                            "vault_meta has no term_index_format" if current is None
+                            else "vault_meta term_index_format is not the current one"
+                        )
+        return reasons
 
     def _adopt_keyless_in_memory(self) -> None:
         """Replace the read-only connection to a keyless file with an in-memory copy in which every row
