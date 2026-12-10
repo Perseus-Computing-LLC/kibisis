@@ -180,7 +180,6 @@ def test_control_model_caller_can_store_control_characters_through_the_mcp_tool(
 # --------------------------------------------------------------------------------------------
 
 
-@pytest.mark.xfail(strict=True, reason="TUI-01: backspace in stored content erases text from the reviewer's screen")
 def test_tui01_backspace_in_content_cannot_hide_text_from_the_reviewer(tmp_path: Path) -> None:
     """Finding TUI-01. Correct behaviour: every character of the stored content is visible (control
     characters shown in a visible form), so the reviewer admits what they read. Today the content
@@ -191,7 +190,6 @@ def test_tui01_backspace_in_content_cannot_hide_text_from_the_reviewer(tmp_path:
     assert content_rows and "evil" in content_rows[0]
 
 
-@pytest.mark.xfail(strict=True, reason="TUI-01: carriage return in a stored key overwrites the scope/category/key shown")
 def test_tui01_carriage_return_in_key_cannot_overwrite_the_row_identity(tmp_path: Path) -> None:
     """Finding TUI-01. Correct behaviour: the list row and the detail line start with the real
     ``scope/category:`` prefix followed by the real key. Today a key of 39 ``A`` characters, a CR and
@@ -205,7 +203,6 @@ def test_tui01_carriage_return_in_key_cannot_overwrite_the_row_identity(tmp_path
     assert not rows[2].startswith("note:benign")
 
 
-@pytest.mark.xfail(strict=True, reason="TUI-01: newline in a stored key forges an extra list row and overwrites the detail pane")
 def test_tui01_newline_in_key_cannot_forge_a_second_list_row(tmp_path: Path) -> None:
     """Finding TUI-01. Correct behaviour: one stored entry occupies one list row. Today the key
     ``k1<LF>FAKE ROW`` draws a second row ``FAKE ROW  [model]  <date>`` that is not an entry.
@@ -217,7 +214,6 @@ def test_tui01_newline_in_key_cannot_forge_a_second_list_row(tmp_path: Path) -> 
     assert not any(r.startswith("FAKE ROW") for r in rows)
 
 
-@pytest.mark.xfail(strict=True, reason="TUI-01: bidirectional override characters from stored keys reach the terminal")
 def test_tui01_bidi_override_in_key_does_not_reach_the_terminal(tmp_path: Path) -> None:
     """Finding TUI-01. Correct behaviour: U+202E (right-to-left override) and its relatives are
     replaced before drawing. Today the raw character is sent to the terminal. (Convention: module
@@ -228,14 +224,15 @@ def test_tui01_bidi_override_in_key_does_not_reach_the_terminal(tmp_path: Path) 
 
 
 def test_pass_escape_sequences_in_key_are_made_inert_by_curses(tmp_path: Path) -> None:
-    """PASS (checklist 1, ESC/CSI/OSC part). The TUI has no sanitiser of its own, but stdlib curses
-    draws ESC as the two visible characters ``^[`` and BEL as ``^G``, so a CSI ``ESC [ 2 J`` or an OSC
-    title sequence stored in a key is not delivered to the terminal as a sequence. (Convention:
-    module docstring.)"""
+    """PASS (checklist 1, ESC/CSI/OSC part). A CSI ``ESC [ 2 J`` or an OSC title sequence stored in a
+    key is not delivered to the terminal as a sequence. At the review base stdlib curses alone did
+    this and drew ESC as ``^[`` and BEL as ``^G``; since the TUI fix the screen's own preparation
+    step shows them as ``\\x1b`` and ``\\x07``, the same form as every other control character.
+    (Convention: module docstring.)"""
     res, raw = _draw_under_pty(tmp_path, [{"key": "k\x1b[2J\x1b]0;PWNED\x07x", "content": "c"}])
     rows = _rows(res)
     assert res["draw"] == "ok"
-    assert "k^[[2J^[]0;PWNED^Gx" in rows[2]
+    assert "k\\x1b[2J\\x1b]0;PWNED\\x07x" in rows[2]
     assert b"\x1b]0;PWNED" not in raw
     assert b"\x1b[2J\x1b]" not in raw
 
@@ -265,7 +262,6 @@ def test_pass_very_long_and_combining_keys_are_clipped_without_error(tmp_path: P
 # --------------------------------------------------------------------------------------------
 
 
-@pytest.mark.xfail(strict=True, reason="TUI-02: a NUL in a stored key makes _draw_screen raise ValueError")
 def test_tui02_nul_in_key_does_not_break_the_screen(tmp_path: Path) -> None:
     """Finding TUI-02. Correct behaviour: the screen draws whatever the entries contain. Today
     ``addnstr`` raises ``ValueError: embedded null character`` and nothing is drawn. (Convention:
@@ -274,14 +270,12 @@ def test_tui02_nul_in_key_does_not_break_the_screen(tmp_path: Path) -> None:
     assert res["draw"] == "ok"
 
 
-@pytest.mark.xfail(strict=True, reason="TUI-02: a NUL in stored content makes _draw_screen raise ValueError")
 def test_tui02_nul_in_content_does_not_break_the_screen(tmp_path: Path) -> None:
     """Finding TUI-02, content variant. (Convention: module docstring.)"""
     res, _ = _draw_under_pty(tmp_path, [{"key": "k1", "content": "c\x00d"}])
     assert res["draw"] == "ok"
 
 
-@pytest.mark.xfail(strict=True, reason="TUI-02: multi-line stored content runs off the screen and raises curses.error")
 def test_tui02_many_newlines_in_content_do_not_break_the_screen(tmp_path: Path) -> None:
     """Finding TUI-02, newline variant. Correct behaviour: content is clipped to the detail pane.
     Today 60 short lines scroll past the bottom row, ``addnstr`` returns ERR and the help and
@@ -293,7 +287,6 @@ def test_tui02_many_newlines_in_content_do_not_break_the_screen(tmp_path: Path) 
     assert rows[22].startswith("Keys: [j/k] move")
 
 
-@pytest.mark.xfail(strict=True, reason="TUI-02: the status line built from a stored key raises curses.error after the action committed")
 def test_tui02_status_line_after_admitting_a_newline_key_does_not_break_the_screen(tmp_path: Path) -> None:
     """Finding TUI-02, status-line variant. The admission commits, then the status message
     ``Admitted default/note:k1<LF>FAKE ROW.`` is written on the last screen row and ``addnstr``
@@ -347,7 +340,6 @@ def _draw_recorded(monkeypatch: pytest.MonkeyPatch, ctrl: TuiController) -> str:
     return "\n".join(screen.drawn)
 
 
-@pytest.mark.xfail(strict=True, reason="TUI-03: content of an entry labelled sensitivity=confidential is drawn by default")
 def test_tui03_confidential_candidate_content_is_hidden_until_toggled(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Finding TUI-03. Correct behaviour: an entry whose metadata says ``sensitivity: confidential``
     is listed, but its content is not drawn until the operator asks for it. Today the package has
@@ -364,7 +356,6 @@ def test_tui03_confidential_candidate_content_is_hidden_until_toggled(tmp_path: 
         vault.close()
 
 
-@pytest.mark.xfail(strict=True, reason="TUI-03: conflict snapshots of entries labelled confidential are drawn by default")
 def test_tui03_confidential_conflict_snapshots_are_hidden_until_toggled(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Finding TUI-03, Merge Conflicts tab. (Convention: module docstring.)"""
     va = SQLiteMemoryVault(str(tmp_path / "a.sqlite"), passphrase=PASS_A, auto_gate=False, verification_quorum=1)
@@ -416,7 +407,6 @@ def test_pass_audit_and_health_tabs_do_not_draw_entry_content(tmp_path: Path, mo
 # --------------------------------------------------------------------------------------------
 
 
-@pytest.mark.xfail(strict=True, reason="TUI-01: a key of double-width characters spills over the next entry's row")
 def test_tui01_wide_characters_in_one_key_do_not_overwrite_the_next_row(tmp_path: Path) -> None:
     """Finding TUI-01, width variant. ``addnstr`` is given a character count, not a column count,
     so 60 double-width characters wrap onto the following row. Correct behaviour: the row of the
@@ -437,7 +427,6 @@ def test_control_two_plain_entries_occupy_two_clean_rows(tmp_path: Path) -> None
     assert rows[3].startswith(" default/note:plain")
 
 
-@pytest.mark.xfail(strict=True, reason="TUI-02: the status line built from a double-width key raises curses.error after the action committed")
 def test_tui02_status_line_after_admitting_a_wide_key_does_not_break_the_screen(tmp_path: Path) -> None:
     """Finding TUI-02, width variant of the status line. (Convention: module docstring.)"""
     res, _ = _draw_under_pty(tmp_path, [{"key": "\u6f22" * 60, "content": "c"}], admit=True)
@@ -456,7 +445,6 @@ def test_control_plain_conflict_draws_local_and_peer_rows(tmp_path: Path) -> Non
     assert "PEER:  peer text" in rows
 
 
-@pytest.mark.xfail(strict=True, reason="TUI-01: a carriage return in the peer's text overwrites the PEER label in the conflict view")
 def test_tui01_carriage_return_in_peer_text_cannot_relabel_the_conflict_rows(tmp_path: Path) -> None:
     """Finding TUI-01, Merge Conflicts tab. Text from the other vault is drawn the same way.
     Correct behaviour: the view has exactly one row starting ``LOCAL:`` and one starting ``PEER:``.
@@ -470,7 +458,6 @@ def test_tui01_carriage_return_in_peer_text_cannot_relabel_the_conflict_rows(tmp
     assert len([r for r in rows if r.startswith("PEER:")]) == 1
 
 
-@pytest.mark.xfail(strict=True, reason="TUI-02: a NUL in the peer's text makes the Merge Conflicts tab fail to draw")
 def test_tui02_nul_in_peer_text_does_not_break_the_conflict_view(tmp_path: Path) -> None:
     """Finding TUI-02, Merge Conflicts tab: the conflict cannot be looked at, so it cannot be
     resolved from the TUI. (Convention: module docstring.)"""
@@ -484,7 +471,6 @@ def test_tui02_nul_in_peer_text_does_not_break_the_conflict_view(tmp_path: Path)
 # --------------------------------------------------------------------------------------------
 
 
-@pytest.mark.xfail(strict=True, reason="TUI-19: content past the right edge is cut with no marker and cannot be scrolled")
 def test_tui19_reviewer_can_tell_that_content_continues_past_the_screen_edge(tmp_path: Path) -> None:
     """Finding TUI-19. Design 5.1 item 1: "view full content". Correct behaviour: the tail of a
     long content is on screen, or the screen says that more follows. Today a 140-character
