@@ -100,7 +100,6 @@ def test_pass_control_n2_19_the_edit_is_caught_while_the_row_is_clear(tmp_path, 
         v.close()
 
 
-@pytest.mark.xfail(strict=True, reason="N2-19")
 def test_finding_n2_19_redacting_an_edited_row_makes_the_journal_verify_again(tmp_path, plain_pages):
     """N2-19 (Low): ``redact_journal_rows`` does not check the journal (or the rows it is about to blank)
     first. After the edit of the control, a person redacts row 1 (a routine clean-up, or a spill purge that

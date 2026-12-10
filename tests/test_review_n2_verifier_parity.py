@@ -109,7 +109,7 @@ def python_accepts(rows, floor=3):
                 value_commitment=r["value_commitment"], meta_commitment=r["meta_commitment"],
                 redacted=bool(r["redacted"]),
             )
-            if not verifier.feed(ev):
+            if not verifier.feed(ev, metadata_text=r["metadata_json"]):  # the stored text, as verify_audit_chain gives it
                 return False
         return bool(verifier.finish(head_of(rows)))
     except Exception as exc:  # noqa: BLE001
@@ -199,7 +199,6 @@ def test_pass_control_n2_10_the_fallback_commitment_matches_the_crate_on_a_canon
     assert A._salted_commitment_py(A._VALUE_COMMIT_DOMAIN, good, b"abc") == N.value_commitment_v4(good, "abc")
 
 
-@pytest.mark.xfail(strict=True, reason="N2-10")
 @pytest.mark.parametrize("spelling", ["upper", "spaced"])
 def test_finding_n2_10_python_fallback_commitment_takes_non_canonical_salts(spelling):
     """N2-10 (Low): the pure-Python commitment used when the native module lacks the format 4 functions
@@ -340,7 +339,6 @@ def test_pass_control_n2_10_the_crate_refuses_metadata_text_that_differs_from_th
     assert native_accepts(rows) is False and python_accepts(rows) is False
 
 
-@pytest.mark.xfail(strict=True, reason="N2-10")
 @pytest.mark.parametrize("text", LAX_METADATA_TEXT[:3])
 def test_finding_n2_10_python_verifier_accepts_metadata_text_that_was_not_committed(text):
     """N2-10 (Low): the Python verifier re-canonicalises the PARSED metadata before checking the commitment,
@@ -352,7 +350,6 @@ def test_finding_n2_10_python_verifier_accepts_metadata_text_that_was_not_commit
     assert python_accepts(rows) is False
 
 
-@pytest.mark.xfail(strict=True, reason="N2-10")
 @pytest.mark.parametrize("text", ["{ }", " {}", "{}\n"])
 def test_finding_n2_10_python_verifier_accepts_a_redacted_row_whose_metadata_text_is_not_exactly_empty(text):
     """N2-10 (Low): same cause on a redacted row: the crate demands the literal ``{}``, Python accepts any
@@ -362,7 +359,6 @@ def test_finding_n2_10_python_verifier_accepts_a_redacted_row_whose_metadata_tex
     assert python_accepts(rows) is False
 
 
-@pytest.mark.xfail(strict=True, reason="N2-10")
 @pytest.mark.parametrize("entries", [[True], [[1], 1]])
 def test_finding_n2_10_python_verifier_counts_true_and_mixed_lists_as_coverage(entries):
     """N2-10 (Low): ``isinstance(True, int)`` makes ``"redacted_sequences":[true]`` cover row 1 in Python, and a
@@ -383,7 +379,6 @@ def test_pass_control_n2_08_a_wrong_but_iterable_field_is_a_plain_refusal():
     assert python_accepts(rows) is False and native_accepts(rows) is False
 
 
-@pytest.mark.xfail(strict=True, reason="N2-08")
 @pytest.mark.parametrize("value", [None, 5])
 def test_finding_n2_08_python_verifier_raises_on_non_iterable_redacted_sequences(value):
     """N2-08 (Low): ``for seq in ev.metadata.get("redacted_sequences", ())`` raises TypeError when the field is

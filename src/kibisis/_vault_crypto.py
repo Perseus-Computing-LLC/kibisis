@@ -517,7 +517,10 @@ class EntryIntegrityMixin:
         on the file's word, R6-1). Shown by ``health`` and ``review list`` for as long as the event is
         the latest migration, since every adopted row is a candidate on nobody's word until a person
         reviews it. A read-only open with the opt-in (which demotes the rows in memory and writes
-        nothing, R6-3) reports its in-memory adoption with ``sequence`` None."""
+        nothing, R6-3) reports its in-memory adoption with ``sequence`` None.
+
+        Raises :class:`VaultIntegrityError` when that event is marked redacted (see
+        ``JOURNAL_PROTECTED_ACTIONS``): the notice is not dropped on the word of a column nothing signs."""
         view = getattr(self, "_keyless_adoption_view", None)
         if view:
             return dict(view)
@@ -530,6 +533,18 @@ class EntryIntegrityMixin:
             return None
         if row is None:
             return None
+        # A file written before the ``redacted`` column existed and opened read-only has no such
+        # column, and so no marked row: it is read as before.
+        has_flag = any(c[1] == "redacted" for c in self._conn.execute("PRAGMA table_info(audit_journal)"))
+        if has_flag and self._conn.execute(
+            "SELECT COALESCE(redacted, 0) FROM audit_journal WHERE sequence = ?", (row["sequence"],)
+        ).fetchone()[0]:
+            # A blanked event would read as "nothing was adopted". The redaction API never blanks a
+            # ``migrate`` event and the mark is not authenticated, so this is a changed file.
+            raise VaultIntegrityError(
+                f"{self.db_path}: journal row {int(row['sequence'])} of a protected action is marked redacted: "
+                "the journal was changed outside kibisis"
+            )
         try:
             meta = json.loads(row["metadata_json"] or "{}")
         except (TypeError, ValueError):
@@ -1079,7 +1094,9 @@ class EntryIntegrityMixin:
         that no later ``tombstone_lifted`` event undid must still have its row (by category, key, value
         digest and scope) at no lower a class than the event journaled (``metadata.origin_class``). A row
         removed, edited or replaced by an older lower-class copy behind the vault's back raises
-        :class:`VaultIntegrityError`. Other journal actions are not consulted.
+        :class:`VaultIntegrityError`. Other journal actions are not consulted, except that a row of any
+        action in ``JOURNAL_PROTECTED_ACTIONS`` that is marked redacted raises the same error: those
+        rows are never redacted through the API, and the mark is not authenticated.
 
         A ``tombstone_lifted`` event names the row it removed. Events written by earlier releases from a
         lower-class lift (``_lift_lower_class_tombstones``) named the writer's entry instead and put the
@@ -1087,7 +1104,24 @@ class EntryIntegrityMixin:
         matched through the metadata so such vaults still open (R3-AB1): by the named ``category:key``
         when it differs from the event's own, and by the named scope whenever it differs from the
         event's (a global ``'*'`` row lifted by a write under the same ``category:key``, R4-3)."""
+        from ._vault_audit import JOURNAL_PROTECTED_ACTIONS
         from ._vault_review import ORIGIN_CLASSES, _class_rank
+
+        # The ``redacted`` column is under no hash or MAC, so it must not take an event out of this
+        # check. The redaction API refuses these actions; a flag on one was set outside kibisis.
+        protected = sorted(JOURNAL_PROTECTED_ACTIONS)
+        # A file written before the column existed and opened read-only has no marked row.
+        has_flag = any(c[1] == "redacted" for c in self._conn.execute("PRAGMA table_info(audit_journal)"))
+        flagged = self._conn.execute(
+            "SELECT sequence FROM audit_journal WHERE COALESCE(redacted, 0) != 0 "
+            f"AND action IN ({', '.join('?' for _ in protected)}) ORDER BY sequence ASC LIMIT 1",
+            protected,
+        ).fetchone() if has_flag else None
+        if flagged is not None:
+            raise VaultIntegrityError(
+                f"{self.db_path}: journal row {int(flagged['sequence'])} of a protected action is marked redacted: "
+                "the journal was changed outside kibisis"
+            )
 
         rows = self._conn.execute(
             "SELECT category, key, scope, value_sha256, canonical_sha256, origin_class, tombstone_mac "
@@ -1099,7 +1133,7 @@ class EntryIntegrityMixin:
         expected: Dict[Tuple[str, str, str, str], Tuple[int, Optional[str]]] = {}
         for ev in self._conn.execute(
             "SELECT sequence, action, category, key, scope, value_sha256, metadata_json FROM audit_journal "
-            "WHERE action IN ('tombstone', 'tombstone_lifted') AND COALESCE(redacted, 0) = 0 ORDER BY sequence ASC"
+            "WHERE action IN ('tombstone', 'tombstone_lifted') ORDER BY sequence ASC"
         ).fetchall():
             ident = (ev["category"], ev["key"], ev["value_sha256"], ev["scope"])
             try:

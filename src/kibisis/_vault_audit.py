@@ -37,6 +37,25 @@ _LOCATOR_COMMIT_DOMAIN = b"kibisis journal locator v4:"
 _VALUE_COMMIT_DOMAIN = b"kibisis journal value v4:"
 _META_COMMIT_DOMAIN = b"kibisis journal meta v4:"
 _REDACTION_MAC_DOMAIN = b"kibisis journal redaction v1:"
+_REDACTION_MAC_DOMAIN_V2 = b"kibisis journal redaction v2:"
+
+#: Journal actions that another check reads back later: the tombstone reconciliation at open,
+#: the redaction coverage rule, the keyless-adoption notice and the merge cursor checks. A row
+#: with one of these actions is never redacted, by any path, because blanking it would remove
+#: the evidence the later check depends on. Other modules import this name; do not copy the list.
+JOURNAL_PROTECTED_ACTIONS = frozenset({
+    "tombstone",
+    "tombstone_lifted",
+    "journal_redaction",
+    "migrate",
+    "vault_merge",
+    "merge_peer_reset",
+    "vault_id_rotated",
+})
+
+#: ``vault_meta`` name that pins the public key of the first co-signed legacy redaction. The
+#: value is ``"<scheme>:<sha256 hex of the DER SubjectPublicKeyInfo>:<base64 of the same DER>"``.
+REDACTION_PUBKEY_META = "redaction_pubkey_pin"
 
 
 DEFAULT_ARGUS_LEDGER_PATH: Optional[str] = None
@@ -113,9 +132,11 @@ def _canonical_metadata_json(metadata: Optional[Dict[str, Any]]) -> str:
 
 
 def _salted_commitment_py(domain: bytes, salt_hex: str, payload: bytes) -> str:
+    # One salt has one spelling, as in the crate: bytes.fromhex alone would also take uppercase
+    # and space-separated hex.
+    if not isinstance(salt_hex, str) or len(salt_hex) != 64 or any(c not in "0123456789abcdef" for c in salt_hex):
+        raise ValueError("commitment_salt must be 64 lowercase hex characters")
     salt = bytes.fromhex(salt_hex)
-    if len(salt) != 32:
-        raise ValueError("commitment_salt must be 32 bytes (64 hex characters)")
     return hashlib.sha256(domain + salt + b"\x00" + payload).hexdigest()
 
 
@@ -229,6 +250,154 @@ def _redaction_mac_v1(
     return hmac.new(signing_key, msg, hashlib.sha256).hexdigest()
 
 
+def _exact_float(value: Any) -> str:
+    """Text of a stored REAL that changes whenever the stored number changes."""
+    return repr(float(value))
+
+
+def _redaction_payload_v2(
+    sequence: int,
+    original_format: int,
+    original_event_hash: str,
+    incident_id: str,
+    author_id: Optional[str],
+    *,
+    row_action: str,
+    row_scope: str,
+    row_timestamp: float,
+    row_author_id: Optional[str],
+    redacted_at: float,
+) -> bytes:
+    """What the MAC and the co-signature of a legacy-row redaction record cover.
+
+    A redacted legacy row can no longer be hashed, so the fields that stay on it (action, scope,
+    timestamp, author) and the time of the redaction are bound here; otherwise a writer to the
+    file could change them unseen. An absent author is ``null``, the empty author is ``""``.
+    """
+    body = json.dumps(
+        [
+            2,
+            int(sequence),
+            int(original_format),
+            original_event_hash,
+            incident_id,
+            author_id,
+            row_action,
+            row_scope,
+            _exact_float(row_timestamp),
+            row_author_id,
+            _exact_float(redacted_at),
+        ],
+        separators=(",", ":"),
+        ensure_ascii=False,
+    ).encode("utf-8")
+    return _REDACTION_MAC_DOMAIN_V2 + body
+
+
+def _redaction_mac_v2(signing_key: bytes, payload: bytes) -> str:
+    return hmac.new(bytes(signing_key), payload, hashlib.sha256).hexdigest()
+
+
+def _redaction_pubkey_pin(public_pem: bytes) -> Optional[str]:
+    """Pin text for a redaction public key, or None when the bytes are not a key this code verifies."""
+    import base64
+
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import ec, ed25519
+
+    try:
+        pub = serialization.load_pem_public_key(bytes(public_pem))
+    except Exception:  # noqa: BLE001 - any unreadable key is simply not a key
+        return None
+    if isinstance(pub, ec.EllipticCurvePublicKey) and isinstance(pub.curve, ec.SECP384R1):
+        scheme = "ecdsa-p384-sha384"
+    elif isinstance(pub, ed25519.Ed25519PublicKey):
+        scheme = "ed25519"
+    else:
+        return None
+    der = pub.public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
+    return f"{scheme}:{hashlib.sha256(der).hexdigest()}:{base64.b64encode(der).decode('ascii')}"
+
+
+def _redaction_pin_for_private(private_pem: bytes) -> str:
+    """Pin text for the public half of a redaction signing key."""
+    from cryptography.hazmat.primitives import serialization
+
+    key = serialization.load_pem_private_key(private_pem, password=None)
+    public_pem = key.public_key().public_bytes(
+        serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo
+    )
+    pin = _redaction_pubkey_pin(public_pem)
+    if pin is None:
+        raise ValueError(f"unsupported redaction signing key type: {type(key).__name__}")
+    return pin
+
+
+def _pinned_public_pem(pin: str) -> Optional[bytes]:
+    """PEM of the key a pin carries, or None when the pin holds a fingerprint only or is damaged."""
+    import base64
+
+    from cryptography.hazmat.primitives import serialization
+
+    parts = str(pin).split(":")
+    if len(parts) != 3 or not parts[2]:
+        return None
+    try:
+        der = base64.b64decode(parts[2], validate=True)
+        if hashlib.sha256(der).hexdigest() != parts[1]:
+            return None
+        pub = serialization.load_der_public_key(der)
+        return pub.public_bytes(serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo)
+    except Exception:  # noqa: BLE001 - a damaged pin carries no usable key
+        return None
+
+
+def _pin_identity(pin: str) -> str:
+    """Scheme and fingerprint of a pin: what two pins of the same key have in common."""
+    return ":".join(str(pin).split(":")[:2])
+
+
+def _journal_row_problem(row: Any) -> Optional[str]:
+    """Why a clear journal row does not match what its hash covers, or None when it does.
+
+    The same per-row test the verifier applies, without the link to the row before it.
+    """
+    fmt = int(row["format"] or 1)
+    try:
+        metadata = json.loads(row["metadata_json"])
+        if not isinstance(metadata, dict):
+            raise ValueError("not an object")
+    except (TypeError, ValueError):
+        return "has unreadable metadata"
+    try:
+        if fmt >= 4:
+            salt = row["commitment_salt"]
+            stored = (row["locator_commitment"], row["value_commitment"], row["meta_commitment"])
+            if not salt or not all(stored):
+                return "does not match its commitments"
+            expected = (
+                _locator_commitment_v4(salt, row["scope"], row["category"], row["key"]),
+                _value_commitment_v4(salt, row["value_sha256"]),
+                _meta_commitment_v4(salt, row["metadata_json"]),
+            )
+            if not all(hmac.compare_digest(e, str(s)) for e, s in zip(expected, stored)):
+                return "does not match its commitments"
+            recomputed = _event_hash_v4(
+                int(row["sequence"]), row["timestamp"], row["action"], row["scope"], stored[0], stored[1],
+                row["prev_hash"], row["author_id"], stored[2],
+            )
+        else:
+            recomputed = _event_hash(
+                row["sequence"], row["timestamp"], row["action"], row["category"], row["key"], row["scope"],
+                row["value_sha256"], row["prev_hash"], row["author_id"], metadata, fmt=fmt,
+            )
+    except (TypeError, ValueError):
+        return "does not match its commitments"
+    if not hmac.compare_digest(recomputed, str(row["event_hash"])):
+        return "does not hash to its event_hash"
+    return None
+
+
 def _sign_redaction_asymmetric(private_pem: bytes, payload: bytes) -> tuple[str, bytes]:
     """Sign a legacy-row redaction payload with ECDSA P-384 / SHA-384 or Ed25519."""
     from cryptography.hazmat.primitives import hashes, serialization
@@ -300,12 +469,33 @@ class ChainVerifier:
         head_required: bool = False,
         redactions: Optional[Dict[int, Dict[str, Any]]] = None,
         redaction_pubkey: Optional[bytes] = None,
+        redaction_pin: Optional[str] = None,
     ) -> None:
         self._signing_key = bytes(signing_key)
         self.format_floor = int(format_floor)
         self.head_required = bool(head_required)
         self._redactions = dict(redactions or {})
         self._redaction_pubkey = redaction_pubkey
+        # The key pinned in vault_meta at the first co-signed redaction decides which signature
+        # counts; a caller's key is only accepted when it is that key. Without a pin the caller's
+        # key is used as given (a vault that never co-signed a redaction has nothing to pin).
+        self._pubkey_error: Optional[str] = None
+        self._signature_required = redaction_pubkey is not None or bool(redaction_pin)
+        if redaction_pin:
+            pin_id = ":".join(str(redaction_pin).split(":")[:2])
+            if redaction_pubkey is not None:
+                given = _redaction_pubkey_pin(redaction_pubkey)
+                if given is None or ":".join(given.split(":")[:2]) != pin_id:
+                    self._pubkey_error = "the redaction public key given is not the key pinned in this vault"
+            else:
+                self._redaction_pubkey = _pinned_public_pem(str(redaction_pin))
+                if self._redaction_pubkey is None:
+                    self._pubkey_error = (
+                        "this vault pins its redaction key by fingerprint only; "
+                        "pass the public key to verify its redaction records"
+                    )
+        self._seen_format_4 = False
+        self._redacted_legacy_pending: set[int] = set()
         self.expected_prev = "0" * 64
         self.count = 0
         self.last_sequence: Optional[int] = None
@@ -313,10 +503,20 @@ class ChainVerifier:
         self._redacted_v4_pending: set[int] = set()
         self.error: Optional[str] = None
 
-    def feed(self, ev: AuditEvent) -> bool:
-        """Check one row; False (with :attr:`error` set) at the first failure."""
+    def feed(self, ev: AuditEvent, *, metadata_text: Optional[str] = None) -> bool:
+        """Check one row; False (with :attr:`error` set) at the first failure.
+
+        ``metadata_text`` is the row's ``metadata_json`` as stored. When given, a format 4 row must
+        hold exactly the text its commitment was made over (``{}`` once redacted), as the crate
+        demands; the parsed ``ev.metadata`` alone cannot show spacing or a shadowed duplicate key.
+        """
         if self.error is not None:
             return False
+        if metadata_text is not None and ev.format == 4:
+            expected_text = "{}" if ev.redacted else _canonical_metadata_json(ev.metadata)
+            if metadata_text != expected_text:
+                self.error = f"row {ev.sequence} stores metadata text that is not the text it committed to"
+                return False
         if ev.sequence != self.count + 1:
             self.error = f"row {self.count} has sequence {ev.sequence}, expected {self.count + 1}"
             return False
@@ -325,6 +525,13 @@ class ChainVerifier:
             return False
         if ev.format > JOURNAL_FORMAT:
             self.error = f"row {ev.sequence} claims journal format {ev.format}, which this version does not know"
+            return False
+        if ev.format >= 4:
+            self._seen_format_4 = True
+        elif self._seen_format_4:
+            # Once the journal has a redactable row it does not go back to a layout that needs a
+            # side record to redact, even in a vault whose floor is still 1-3.
+            self.error = f"row {ev.sequence} is in journal format {ev.format} after a format 4 row"
             return False
         if ev.prev_hash != self.expected_prev:
             self.error = f"row {ev.sequence} does not link to the row before it"
@@ -377,9 +584,10 @@ class ChainVerifier:
                 self.error = f"row {ev.sequence} does not hash to its event_hash"
                 return False
             if ev.action == "journal_redaction":
-                for seq in ev.metadata.get("redacted_sequences", ()):
-                    if isinstance(seq, int) and seq < ev.sequence:
-                        self._redacted_v4_pending.discard(seq)
+                self._redacted_v4_pending.difference_update(
+                    self._covered_sequences(ev.metadata, "redacted_sequences", ev.sequence))
+                self._redacted_legacy_pending.difference_update(
+                    self._covered_sequences(ev.metadata, "legacy_sequences", ev.sequence))
         elif ev.redacted:
             # Legacy (format 1-3) redacted row: must be backed by a verified audit_redactions record.
             if ev.category != "" or ev.key != "" or ev.value_sha256 != "" or bool(ev.metadata):
@@ -389,41 +597,54 @@ class ChainVerifier:
             if rec is None:
                 self.error = f"redacted legacy row {ev.sequence} has no audit_redactions record"
                 return False
-            if int(rec["original_format"]) != ev.format:
+            try:
+                record_format = int(rec["original_format"])
+                payload = _redaction_payload_v2(
+                    ev.sequence,
+                    record_format,
+                    str(rec["original_event_hash"]),
+                    str(rec["incident_id"]),
+                    rec.get("author_id"),
+                    row_action=ev.action,
+                    row_scope=ev.scope,
+                    row_timestamp=ev.timestamp,
+                    row_author_id=ev.author_id,
+                    redacted_at=rec["redacted_at"],
+                )
+                stored_mac = str(rec["hmac_mac"])
+            except (KeyError, TypeError, ValueError, OverflowError):
+                # A record with a missing or mistyped column is a refusal, not an exception.
+                self.error = f"audit_redactions record for row {ev.sequence} is malformed"
+                return False
+            if record_format != ev.format:
                 self.error = f"audit_redactions record for row {ev.sequence} format mismatch"
                 return False
             if not hmac.compare_digest(str(rec["original_event_hash"]), ev.event_hash):
                 self.error = f"audit_redactions record for row {ev.sequence} does not match event_hash"
                 return False
-            expected_mac = _redaction_mac_v1(
-                self._signing_key,
-                ev.sequence,
-                int(rec["original_format"]),
-                str(rec["original_event_hash"]),
-                str(rec["incident_id"]),
-                rec.get("author_id"),
-            )
-            if not hmac.compare_digest(expected_mac, str(rec["hmac_mac"])):
+            # The payload names what is left on the row (action, scope, timestamp, author) and the
+            # time of the redaction, so an edit of any of them fails here.
+            if not hmac.compare_digest(_redaction_mac_v2(self._signing_key, payload), stored_mac):
                 self.error = f"audit_redactions HMAC for row {ev.sequence} does not verify"
                 return False
-            if self._redaction_pubkey is not None:
+            if self._signature_required:
+                if self._pubkey_error is not None:
+                    self.error = self._pubkey_error
+                    return False
                 sig_scheme = rec.get("sig_scheme")
                 signature = rec.get("signature")
                 if not sig_scheme or not signature:
                     self.error = f"audit_redactions record for row {ev.sequence} is missing required asymmetric signature"
                     return False
-                payload = _redaction_payload_v1(
-                    ev.sequence,
-                    int(rec["original_format"]),
-                    str(rec["original_event_hash"]),
-                    str(rec["incident_id"]),
-                    rec.get("author_id"),
-                )
-                if not _verify_redaction_asymmetric(
-                    self._redaction_pubkey, str(sig_scheme), bytes(signature), payload
-                ):
+                try:
+                    signature_ok = _verify_redaction_asymmetric(
+                        bytes(self._redaction_pubkey or b""), str(sig_scheme), bytes(signature), payload)
+                except Exception:  # noqa: BLE001 - a signature column of the wrong type is a refusal
+                    signature_ok = False
+                if not signature_ok:
                     self.error = f"audit_redactions asymmetric signature for row {ev.sequence} does not verify"
                     return False
+            self._redacted_legacy_pending.add(ev.sequence)
         else:
             recomputed = _event_hash(
                 ev.sequence, ev.timestamp, ev.action, ev.category, ev.key, ev.scope, ev.value_sha256, ev.prev_hash,
@@ -438,6 +659,21 @@ class ChainVerifier:
         self.anchored = self.anchored or ev.format >= 3
         return True
 
+    @staticmethod
+    def _covered_sequences(metadata: Any, name: str, before: int) -> set:
+        """Sequences a ``journal_redaction`` event names under ``name``, all below ``before``.
+
+        The crate takes a list of plain non-negative integers and nothing else. A value that is not
+        a list, or a list holding anything else (``true``, a nested list, text), names no row, so
+        the redacted row is then refused for lack of cover instead of raising here.
+        """
+        value = metadata.get(name) if isinstance(metadata, dict) else None
+        if not isinstance(value, list):
+            return set()
+        if any(isinstance(seq, bool) or not isinstance(seq, int) for seq in value):
+            return set()
+        return {seq for seq in value if 0 < seq < before}
+
     def finish(self, head: Optional[Dict[str, Any]]) -> bool:
         """Check the signed head (``{"sequence", "event_hash", "mac"}`` or None) against the rows fed."""
         if self.error is not None:
@@ -445,6 +681,16 @@ class ChainVerifier:
         if self._redacted_v4_pending:
             missing = min(self._redacted_v4_pending)
             self.error = f"redacted row {missing} is not covered by a later journal_redaction event"
+            return False
+        if self._redacted_legacy_pending:
+            # A record alone is not enough: it could have been copied from another copy of this
+            # vault. The journal itself must say the row was redacted.
+            missing = min(self._redacted_legacy_pending)
+            self.error = f"redacted legacy row {missing} is not named by a later journal_redaction event"
+            return False
+        if self._pubkey_error is not None and self._redaction_pubkey is not None:
+            # A key was given and it is not the pinned one: refused even when no record needed it.
+            self.error = self._pubkey_error
             return False
         if head is None:
             if self.head_required or self.anchored:
@@ -779,39 +1025,64 @@ class AuditJournalMixin:
         if not unique_seqs:
             return {"redacted_sequences": [], "legacy_sequences": [], "event_sequence": None}
 
-        placeholders = ",".join("?" for _ in unique_seqs)
-        rows = cursor.execute(
-            f"SELECT sequence, format, event_hash, redacted FROM audit_journal "
-            f"WHERE sequence IN ({placeholders}) ORDER BY sequence ASC",
-            unique_seqs,
-        ).fetchall()
+        rows: List[Any] = []
+        for start in range(0, len(unique_seqs), 500):
+            chunk = unique_seqs[start:start + 500]
+            placeholders = ",".join("?" for _ in chunk)
+            rows.extend(cursor.execute(
+                "SELECT sequence, timestamp, action, category, key, scope, value_sha256, prev_hash, event_hash, "
+                "author_id, metadata_json, format, commitment_salt, locator_commitment, value_commitment, "
+                f"meta_commitment, redacted FROM audit_journal WHERE sequence IN ({placeholders}) "
+                "ORDER BY sequence ASC",
+                chunk,
+            ).fetchall())
+        pending = [r for r in rows if not int(r["redacted"] or 0)]
+
+        # Every refusal comes before the first change, so a refused call leaves the journal as it was.
+        for r in pending:
+            if str(r["action"]) in JOURNAL_PROTECTED_ACTIONS:
+                # Second line of defence: callers leave these rows out, and a later check reads them.
+                raise ValueError(
+                    f"journal row {int(r['sequence'])} records a {r['action']} event, which is never redacted; "
+                    "nothing was redacted"
+                )
+        for r in pending:
+            problem = _journal_row_problem(r)
+            if problem is not None:
+                # Blanking a row that no longer matches its hash would erase the trace of the edit
+                # and let the journal verify again.
+                raise ValueError(f"journal row {int(r['sequence'])} {problem}; nothing was redacted")
+        key_pin: Optional[str] = None
+        stored_pin = self._redaction_pin() if any(int(r["format"] or 1) < 4 for r in pending) else None
+        if any(int(r["format"] or 1) < 4 for r in pending):
+            if redaction_signing_key is not None:
+                key_pin = _redaction_pin_for_private(redaction_signing_key)
+                if stored_pin and _pin_identity(stored_pin) != _pin_identity(key_pin):
+                    raise ValueError("the redaction signing key is not the key pinned in this vault; nothing was redacted")
+            elif stored_pin:
+                # A record without the pinned key's signature would fail every later verification.
+                raise ValueError(
+                    "this vault co-signs the redaction records of its older journal rows; "
+                    "pass the pinned redaction signing key. Nothing was redacted"
+                )
 
         now = time.time()
         redacted_v4: List[int] = []
         redacted_legacy: List[int] = []
-        for r in rows:
+        for r in pending:
             seq = int(r["sequence"])
             fmt = int(r["format"] or 1)
-            if int(r["redacted"] or 0):
-                continue
-            if fmt >= 4:
-                cursor.execute(
-                    "UPDATE audit_journal "
-                    "SET category = '', key = '', value_sha256 = '', metadata_json = '{}', "
-                    "commitment_salt = NULL, redacted = 1 "
-                    "WHERE sequence = ?",
-                    (seq,),
-                )
-                redacted_v4.append(seq)
-            else:
+            if fmt < 4:
                 orig_hash = str(r["event_hash"])
-                mac = _redaction_mac_v1(
-                    self._signing_key, seq, fmt, orig_hash, incident_id, author_id
+                payload = _redaction_payload_v2(
+                    seq, fmt, orig_hash, incident_id, author_id,
+                    row_action=r["action"], row_scope=r["scope"], row_timestamp=r["timestamp"],
+                    row_author_id=r["author_id"], redacted_at=now,
                 )
+                mac = _redaction_mac_v2(self._signing_key, payload)
                 sig_scheme: Optional[str] = None
                 sig_bytes: Optional[bytes] = None
                 if redaction_signing_key is not None:
-                    payload = _redaction_payload_v1(seq, fmt, orig_hash, incident_id, author_id)
                     sig_scheme, sig_bytes = _sign_redaction_asymmetric(redaction_signing_key, payload)
                 cursor.execute(
                     "INSERT OR REPLACE INTO audit_redactions "
@@ -820,14 +1091,25 @@ class AuditJournalMixin:
                     "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (seq, fmt, orig_hash, incident_id, author_id, now, mac, sig_scheme, sig_bytes),
                 )
-                cursor.execute(
-                    "UPDATE audit_journal "
-                    "SET category = '', key = '', value_sha256 = '', metadata_json = '{}', "
-                    "commitment_salt = NULL, redacted = 1 "
-                    "WHERE sequence = ?",
-                    (seq,),
-                )
-                redacted_legacy.append(seq)
+            cursor.execute(
+                "UPDATE audit_journal "
+                "SET category = '', key = '', value_sha256 = '', metadata_json = '{}', "
+                "commitment_salt = NULL, redacted = 1 "
+                "WHERE sequence = ?",
+                (seq,),
+            )
+            (redacted_v4 if fmt >= 4 else redacted_legacy).append(seq)
+
+        if redacted_legacy and key_pin is not None and not stored_pin:
+            # First co-signed record: from here on verification demands this key's signature on
+            # every such record, whether or not the caller brings the key.
+            self._set_meta(cursor, REDACTION_PUBKEY_META, key_pin)
+            if self._keyed and self._integrity_format >= 3:
+                self._write_meta_mac(cursor)
+        if redacted_v4 or redacted_legacy:
+            # The blanked text is still in free pages and the WAL until a scrub runs. The debt is
+            # recorded in this transaction, so a scrub that fails or never starts stays owed.
+            self._owe_scrub(cursor)
 
         all_redacted = sorted(redacted_v4 + redacted_legacy)
         if not all_redacted:
@@ -864,7 +1146,12 @@ class AuditJournalMixin:
         cause: str = "manual_redaction",
         redaction_signing_key: Optional[bytes] = None,
     ) -> Dict[str, Any]:
-        """Principal-only redaction of sensitive audit_journal rows without breaking the hash chain."""
+        """Principal-only redaction of sensitive audit_journal rows without breaking the hash chain.
+
+        Raises ``ValueError`` and changes nothing when a named row records one of
+        :data:`JOURNAL_PROTECTED_ACTIONS`, when a named row no longer matches its hash, or when the
+        vault pins a redaction signing key and an older-format row is named without that key.
+        """
         requester = self._requester_class(origin)
         if requester != "principal":
             raise PermissionError(f"a {origin} request cannot redact the audit journal; a person runs it")
@@ -939,7 +1226,7 @@ class AuditJournalMixin:
                             meta_commitment=r["meta_commitment"],
                             redacted=bool(r["redacted"]),
                         )
-                        if not verifier.feed(ev):
+                        if not verifier.feed(ev, metadata_text=r["metadata_json"]):
                             self.last_chain_error = verifier.error
                             return False
                         after = ev.sequence
@@ -979,7 +1266,20 @@ class AuditJournalMixin:
             head_required=anchored,
             redactions=redactions,
             redaction_pubkey=redaction_pubkey,
+            redaction_pin=self._redaction_pin(),
         )
+
+    def _redaction_pin(self) -> Optional[str]:
+        """The redaction public key pinned in ``vault_meta``, or None when no record was co-signed yet.
+
+        In a keyed vault the value is under the meta MAC. A vault without a passphrase has no secret
+        to bind it with, as for everything else it stores.
+        """
+        try:
+            value = self._meta(REDACTION_PUBKEY_META)
+        except sqlite3.OperationalError:
+            return None
+        return str(value) if value else None
 
     def _anchor_journal(self, cursor: Any) -> None:
         """Note in ``vault_meta`` (under the meta MAC) that this keyed vault's journal has held a row, so

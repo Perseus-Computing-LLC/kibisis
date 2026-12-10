@@ -566,6 +566,35 @@ def _tui(args: argparse.Namespace) -> int:
         vault.close()
 
 
+def _verify(args: argparse.Namespace) -> int:
+    """Check the audit journal of a vault, read-only. Exit 0 when it verifies, 1 when it does not,
+    2 when the vault or the key file cannot be opened."""
+    path = args.db or default_db_path()
+    if not os.path.isfile(path):
+        print(f"error: no vault at {path}", file=sys.stderr)
+        return 2
+    redaction_pubkey = None
+    if args.redaction_pubkey:
+        try:
+            with open(args.redaction_pubkey, "rb") as fh:
+                redaction_pubkey = fh.read()
+        except OSError as exc:
+            print(f"refused: cannot read the public key file: {type(exc).__name__}", file=sys.stderr)
+            return 2
+    try:
+        vault = open_vault(path, read_only=True)
+    except Exception as exc:  # wrong or missing passphrase, not a vault, a refused integrity check
+        print(f"refused: {cli_refusal_text(exc)}", file=sys.stderr)
+        return 2
+    try:
+        valid = bool(vault.verify_audit_chain(redaction_pubkey=redaction_pubkey))
+        problem = None if valid else str(vault.last_chain_error or "the journal does not verify")
+    finally:
+        vault.close()
+    print(json.dumps({"journal_valid": valid, "error": problem}, sort_keys=True))
+    return 0 if valid else 1
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m kibisis")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -779,6 +808,18 @@ def main(argv: list[str] | None = None) -> int:
     tu.add_argument("--db", default=None, help="vault file (default: the configured vault)")
     tu.add_argument("--scope", default=None, help="optional scope filter")
     tu.set_defaults(func=_tui)
+
+    vf = sub.add_parser(
+        "verify",
+        help="check the audit journal: every link, every row's hash, the signed head and the redaction records",
+    )
+    vf.add_argument("--db", default=None, help="vault file (default: the configured vault)")
+    vf.add_argument(
+        "--redaction-pubkey", default=None, metavar="PATH",
+        help="PEM public key (ECDSA P-384 or Ed25519) that co-signed the redaction records of format 1-3 rows; "
+             "it must be the key the vault pinned at its first co-signed redaction",
+    )
+    vf.set_defaults(func=_verify)
 
     args = parser.parse_args(argv)
     return int(args.func(args))

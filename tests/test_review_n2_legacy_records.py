@@ -30,6 +30,7 @@ import kibisis.vault as vault_module
 import kibisis_native as N
 from kibisis import SQLiteMemoryVault
 from kibisis import _vault_audit as A
+from kibisis._vault_crypto import VaultIntegrityError
 from kibisis.models import AuditEvent
 from kibisis.vault import _event_hash, _head_mac
 
@@ -234,10 +235,19 @@ def test_pass_signing_keys_of_the_wrong_kind_are_refused_and_change_nothing(tmp_
     assert v._conn.execute("SELECT count(*) FROM audit_redactions").fetchone()[0] == 0 and v.verify_audit_chain()
     v.redact_journal_rows(incident_id="INC-L", author_id="op-1", sequences=[1],
                           redaction_signing_key=_pem_priv(keys["p384"]))
-    v.redact_journal_rows(incident_id="INC-L", author_id="op-1", sequences=[2],
+    # The first co-signed record pins its key: another key, or no key, is refused from then on.
+    for other in (_pem_priv(keys["ed"]), None):
+        with pytest.raises(ValueError):
+            v.redact_journal_rows(incident_id="INC-L", author_id="op-1", sequences=[2], redaction_signing_key=other)
+    assert [r[0] for r in v._conn.execute("SELECT redacted FROM audit_journal WHERE sequence <= 3")] == [1, 0, 0]
+    w = _legacy_vault(tmp_path / "w.sqlite")
+    w.redact_journal_rows(incident_id="INC-L", author_id="op-1", sequences=[2],
                           redaction_signing_key=_pem_priv(keys["ed"]))
     schemes = [r[0] for r in v._conn.execute("SELECT sig_scheme FROM audit_redactions ORDER BY sequence")]
+    schemes += [r[0] for r in w._conn.execute("SELECT sig_scheme FROM audit_redactions ORDER BY sequence")]
+    assert v.verify_audit_chain() and w.verify_audit_chain()
     v.close()
+    w.close()
     assert schemes == ["ecdsa-p384-sha384", "ed25519"]
 
 
@@ -307,10 +317,14 @@ def test_pass_control_n2_06_the_same_edit_is_caught_on_clear_legacy_rows_and_on_
     assert v.verify_audit_chain()
     v.close()
     _file_writer(q, RESIDUAL_EDITS[field])
+    if field == "action":
+        # The row now claims a protected action while marked redacted: refused before verify, at open.
+        with pytest.raises(VaultIntegrityError, match="protected action is marked redacted"):
+            _open(q)
+        return
     assert _verify(q)[0] is False
 
 
-@pytest.mark.xfail(strict=True, reason="N2-06")
 @pytest.mark.parametrize("field", sorted(RESIDUAL_EDITS))
 def test_finding_n2_06_file_writer_rewrites_what_is_left_of_a_redacted_legacy_row(tmp_path, keys, field):
     """N2-06 (Medium): once a legacy row is redacted its event hash can no longer be recomputed, and the
@@ -321,11 +335,15 @@ def test_finding_n2_06_file_writer_rewrites_what_is_left_of_a_redacted_legacy_ro
     p = tmp_path / "v.sqlite"
     _redacted_legacy(p, keys)
     _file_writer(p, RESIDUAL_EDITS[field])
+    if field == "action":
+        # The row now claims a protected action while marked redacted: refused before verify, at open.
+        with pytest.raises(VaultIntegrityError, match="protected action is marked redacted"):
+            _open(p)
+        return
     assert _verify(p)[0] is False
     assert _verify(p, redaction_pubkey=_pem_pub(keys["p384"]))[0] is False
 
 
-@pytest.mark.xfail(strict=True, reason="N2-06")
 def test_finding_n2_06_the_time_of_a_legacy_redaction_is_not_bound(tmp_path, keys):
     """N2-06 (Medium): ``audit_redactions.redacted_at`` is not in the MAC or signature payload either; a writer
     to the file changes when the redaction is said to have happened. Correct: refused. xfail(strict)
@@ -347,7 +365,6 @@ def test_pass_control_n2_07_with_the_public_key_a_stripped_signature_is_refused(
     assert _verify(p, redaction_pubkey=_pem_pub(keys["p384"]))[0] is False
 
 
-@pytest.mark.xfail(strict=True, reason="N2-07")
 def test_finding_n2_07_a_cosigned_record_with_its_signature_stripped_verifies_by_default(tmp_path, keys):
     """N2-07 (Medium): nothing in the vault records that its legacy redactions are co-signed, or by which key
     (no pinned public key or key id in ``vault_meta``; the design's ``sig_key_id`` column does not exist).
@@ -360,7 +377,6 @@ def test_finding_n2_07_a_cosigned_record_with_its_signature_stripped_verifies_by
     assert _verify(p)[0] is False
 
 
-@pytest.mark.xfail(strict=True, reason="N2-07")
 def test_finding_n2_07_no_shipped_caller_hands_the_public_key_to_the_verifier():
     """N2-07 (Medium): the CLI can WRITE the co-signature (``--redaction-key``) but no module of the package
     other than ``_vault_audit.py`` mentions ``redaction_pubkey``: ``verify``, ``health``, the TUI and the MCP
@@ -394,10 +410,11 @@ def _forge_unkeyed_redaction(path, sequence):
 
 def test_pass_unkeyed_vault_forged_legacy_redaction_is_refused_only_with_the_public_key(tmp_path, keys):
     """Item 5, as designed (design 3.4: "keyless vaults need an external asymmetric redaction public key"):
-    in an unkeyed vault the signing key is derived from the path, so a writer to the file computes the HMAC
-    and marks any legacy row redacted; ``verify_audit_chain()`` accepts it and only a verifier handed the
-    public key refuses. Recorded as a PASS of the documented limit; N2-07 is why it matters (no shipped
-    caller hands the key over). Convention: module docstring."""
+    in an unkeyed vault the signing key is derived from the path, so a writer to the file can compute the
+    HMAC of a record. Since the N2-06/N2-07/N2-13 repairs this forgery (the old payload, no signature, no
+    ``journal_redaction`` event) is refused with or without the public key: the vault pinned its redaction
+    key at the first co-signed record. The limit itself stays: an unkeyed vault has no secret, so a writer
+    who also rewrites the pin, the new payload and the journal is not stopped. Convention: module docstring."""
     p = tmp_path / "v.sqlite"
     v = _legacy_vault(p, passphrase=None)
     assert v._signing_key == _path_key(v.db_path)  # control: the key really is public
@@ -405,8 +422,9 @@ def test_pass_unkeyed_vault_forged_legacy_redaction_is_refused_only_with_the_pub
                           redaction_signing_key=_pem_priv(keys["p384"]))
     v.close()
     assert _verify(p, None, redaction_pubkey=_pem_pub(keys["p384"])) == (True, None)
+    assert _verify(p, None) == (True, None)
     _forge_unkeyed_redaction(p, 3)
-    assert _verify(p, None)[0] is True
+    assert _verify(p, None)[0] is False
     assert _verify(p, None, redaction_pubkey=_pem_pub(keys["p384"]))[0] is False
 
 
@@ -440,7 +458,6 @@ def test_pass_control_n2_13_a_format4_row_blanked_without_its_event_is_refused(t
     assert ok is False and "not covered by a later journal_redaction event" in error
 
 
-@pytest.mark.xfail(strict=True, reason="N2-13")
 def test_finding_n2_13_a_legacy_record_replays_onto_a_copy_of_the_vault_with_no_journal_event(tmp_path):
     """N2-13 (Low): design 3.5 rule 5 requires a redacted legacy row to be named in a later
     ``journal_redaction`` event's ``legacy_sequences``; ``ChainVerifier`` checks only the side record. A writer
@@ -473,7 +490,6 @@ def test_pass_a_record_for_a_row_that_is_not_flagged_is_ignored_and_the_row_stil
 # --- N2-08 (vault half): malformed records make the verifier raise ---------------------------------------------
 
 
-@pytest.mark.xfail(strict=True, reason="N2-08", raises=(ValueError, TypeError))
 @pytest.mark.parametrize("edit,with_key", [
     ("UPDATE audit_redactions SET original_format = 'abc'", False),
     ("UPDATE audit_redactions SET signature = 'text, not a blob'", True),
