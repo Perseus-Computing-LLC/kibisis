@@ -482,29 +482,277 @@ fn constant_time_eq(a: &str, b: &str) -> bool {
     a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
-/// Extract non-negative integer sequences from a JSON array field named `field_name` in canonical
-/// `metadata_json`, without pulling in a JSON parser dependency.
-fn extract_u64_array(metadata_json: &str, field_name: &str) -> Vec<u64> {
-    let needle = format!("\"{field_name}\":");
-    let Some(pos) = metadata_json.find(&needle) else {
-        return Vec::new();
-    };
-    let rest = metadata_json[pos + needle.len()..].trim_start();
-    if !rest.starts_with('[') {
-        return Vec::new();
-    }
-    let Some(end) = rest.find(']') else {
-        return Vec::new();
-    };
-    let inner = &rest[1..end];
-    let mut out = Vec::new();
-    for part in inner.split(',') {
-        let t = part.trim();
-        if let Ok(v) = t.parse::<u64>() {
-            out.push(v);
+/// Deepest nesting `top_level_u64_array` follows before it calls the text unreadable.
+const JSON_MAX_DEPTH: usize = 64;
+
+/// A strict reader for the one thing the verifier takes out of `metadata_json`: the integer list
+/// under a top-level key. The crate has no dependencies, so this is a small JSON reader of its own.
+struct JsonReader<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> JsonReader<'a> {
+    fn skip_ws(&mut self) {
+        while let Some(b) = self.bytes.get(self.pos) {
+            if matches!(b, b' ' | b'\t' | b'\n' | b'\r') {
+                self.pos += 1;
+            } else {
+                break;
+            }
         }
     }
-    out
+
+    fn eat(&mut self, byte: u8) -> Option<()> {
+        if self.bytes.get(self.pos) == Some(&byte) {
+            self.pos += 1;
+            Some(())
+        } else {
+            None
+        }
+    }
+
+    fn hex4(&mut self) -> Option<u32> {
+        let chunk = self.bytes.get(self.pos..self.pos + 4)?;
+        let text = std::str::from_utf8(chunk).ok()?;
+        if !text.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        self.pos += 4;
+        u32::from_str_radix(text, 16).ok()
+    }
+
+    /// A string, decoded. `None` for anything JSON does not allow in one.
+    fn string(&mut self) -> Option<String> {
+        self.eat(b'"')?;
+        let mut out: Vec<u8> = Vec::new();
+        loop {
+            let b = *self.bytes.get(self.pos)?;
+            self.pos += 1;
+            match b {
+                b'"' => return String::from_utf8(out).ok(),
+                b'\\' => {
+                    let e = *self.bytes.get(self.pos)?;
+                    self.pos += 1;
+                    let ch = match e {
+                        b'"' => '"',
+                        b'\\' => '\\',
+                        b'/' => '/',
+                        b'b' => '\u{8}',
+                        b'f' => '\u{c}',
+                        b'n' => '\n',
+                        b'r' => '\r',
+                        b't' => '\t',
+                        b'u' => {
+                            let hi = self.hex4()?;
+                            let code = if (0xD800..0xDC00).contains(&hi) {
+                                self.eat(b'\\')?;
+                                self.eat(b'u')?;
+                                let lo = self.hex4()?;
+                                if !(0xDC00..0xE000).contains(&lo) {
+                                    return None;
+                                }
+                                0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00)
+                            } else {
+                                hi
+                            };
+                            char::from_u32(code)?
+                        }
+                        _ => return None,
+                    };
+                    let mut buf = [0u8; 4];
+                    out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+                }
+                0..=0x1f => return None,
+                _ => out.push(b),
+            }
+        }
+    }
+
+    /// A number by the JSON grammar. `Some(Some(n))` when it is a non-negative integer that fits
+    /// `u64` and is written as one (no fraction, no exponent); `Some(None)` for any other number.
+    fn number(&mut self) -> Option<Option<u64>> {
+        let start = self.pos;
+        let negative = self.eat(b'-').is_some();
+        let digits_start = self.pos;
+        while self.bytes.get(self.pos).is_some_and(|b| b.is_ascii_digit()) {
+            self.pos += 1;
+        }
+        let digits = &self.bytes[digits_start..self.pos];
+        if digits.is_empty() || (digits.len() > 1 && digits[0] == b'0') {
+            return None;
+        }
+        let mut integer = true;
+        if self.eat(b'.').is_some() {
+            integer = false;
+            let frac = self.pos;
+            while self.bytes.get(self.pos).is_some_and(|b| b.is_ascii_digit()) {
+                self.pos += 1;
+            }
+            if self.pos == frac {
+                return None;
+            }
+        }
+        if matches!(self.bytes.get(self.pos), Some(b'e' | b'E')) {
+            integer = false;
+            self.pos += 1;
+            if matches!(self.bytes.get(self.pos), Some(b'+' | b'-')) {
+                self.pos += 1;
+            }
+            let exp = self.pos;
+            while self.bytes.get(self.pos).is_some_and(|b| b.is_ascii_digit()) {
+                self.pos += 1;
+            }
+            if self.pos == exp {
+                return None;
+            }
+        }
+        if !integer || negative {
+            return Some(None);
+        }
+        let text = std::str::from_utf8(&self.bytes[start..self.pos]).ok()?;
+        Some(text.parse::<u64>().ok())
+    }
+
+    fn literal(&mut self, word: &[u8]) -> Option<()> {
+        if self.bytes.get(self.pos..self.pos + word.len()) == Some(word) {
+            self.pos += word.len();
+            Some(())
+        } else {
+            None
+        }
+    }
+
+    /// Read one value of any kind and drop it. `None` when it is not JSON or nests too deep.
+    fn skip_value(&mut self, depth: usize) -> Option<()> {
+        if depth > JSON_MAX_DEPTH {
+            return None;
+        }
+        self.skip_ws();
+        match *self.bytes.get(self.pos)? {
+            b'{' => {
+                self.pos += 1;
+                self.skip_ws();
+                if self.eat(b'}').is_some() {
+                    return Some(());
+                }
+                loop {
+                    self.skip_ws();
+                    self.string()?;
+                    self.skip_ws();
+                    self.eat(b':')?;
+                    self.skip_value(depth + 1)?;
+                    self.skip_ws();
+                    if self.eat(b',').is_some() {
+                        continue;
+                    }
+                    return self.eat(b'}');
+                }
+            }
+            b'[' => {
+                self.pos += 1;
+                self.skip_ws();
+                if self.eat(b']').is_some() {
+                    return Some(());
+                }
+                loop {
+                    self.skip_value(depth + 1)?;
+                    self.skip_ws();
+                    if self.eat(b',').is_some() {
+                        continue;
+                    }
+                    return self.eat(b']');
+                }
+            }
+            b'"' => self.string().map(|_| ()),
+            b't' => self.literal(b"true"),
+            b'f' => self.literal(b"false"),
+            b'n' => self.literal(b"null"),
+            _ => self.number().map(|_| ()),
+        }
+    }
+
+    /// The value under the wanted key when it is an array: its elements that are integers written
+    /// as integers. `Some(None)` when the value is well formed but not an array.
+    fn u64_array_or_skip(&mut self) -> Option<Option<Vec<u64>>> {
+        self.skip_ws();
+        if self.bytes.get(self.pos) != Some(&b'[') {
+            self.skip_value(1)?;
+            return Some(None);
+        }
+        self.pos += 1;
+        let mut out = Vec::new();
+        self.skip_ws();
+        if self.eat(b']').is_some() {
+            return Some(Some(out));
+        }
+        loop {
+            self.skip_ws();
+            let first = *self.bytes.get(self.pos)?;
+            if first == b'-' || first.is_ascii_digit() {
+                if let Some(v) = self.number()? {
+                    out.push(v);
+                }
+            } else {
+                self.skip_value(2)?;
+            }
+            self.skip_ws();
+            if self.eat(b',').is_some() {
+                continue;
+            }
+            self.eat(b']')?;
+            return Some(Some(out));
+        }
+    }
+}
+
+/// The non-negative integers in the array under the TOP-LEVEL key `field_name` of `metadata_json`.
+///
+/// Empty when the text is not one JSON object, when the key is absent, or when its value is not an
+/// array: the caller then has no coverage for any row, which is the refusing side. Only a key of
+/// the outermost object counts (a list inside a nested object or inside a string is not read), the
+/// last of two equal keys wins, and an element counts only when it is written as an integer. These
+/// are the rules of the Python verifier, which reads the same field with a JSON parser.
+fn top_level_u64_array(metadata_json: &str, field_name: &str) -> Vec<u64> {
+    let mut reader = JsonReader {
+        bytes: metadata_json.as_bytes(),
+        pos: 0,
+    };
+    let mut found: Vec<u64> = Vec::new();
+    let parsed = (|| -> Option<()> {
+        reader.skip_ws();
+        reader.eat(b'{')?;
+        reader.skip_ws();
+        if reader.eat(b'}').is_none() {
+            loop {
+                reader.skip_ws();
+                let key = reader.string()?;
+                reader.skip_ws();
+                reader.eat(b':')?;
+                if key == field_name {
+                    found = reader.u64_array_or_skip()?.unwrap_or_default();
+                } else {
+                    reader.skip_value(1)?;
+                }
+                reader.skip_ws();
+                if reader.eat(b',').is_some() {
+                    continue;
+                }
+                reader.eat(b'}')?;
+                break;
+            }
+        }
+        reader.skip_ws();
+        if reader.pos == reader.bytes.len() {
+            Some(())
+        } else {
+            None
+        }
+    })();
+    match parsed {
+        Some(()) => found,
+        None => Vec::new(),
+    }
 }
 
 /// Verify every link and hash in `events`, then the signed head.
@@ -628,7 +876,7 @@ pub fn verify_chain_with(
                 }
                 if ev.action == "journal_redaction" {
                     if let Some(mj) = ev.metadata_json.as_deref() {
-                        for seq in extract_u64_array(mj, "redacted_sequences") {
+                        for seq in top_level_u64_array(mj, "redacted_sequences") {
                             if seq < ev.sequence {
                                 redacted_v4_pending.remove(&seq);
                             }
