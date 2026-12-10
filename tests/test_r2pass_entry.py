@@ -11,6 +11,9 @@ Everything is in-process: the subcommands are called as ``main([...])`` with the
 prompts replaced by monkeypatch, the screen is driven through ``run_tui`` with a recording window, the MCP
 server through ``handle_request``. Every vault lives under ``tmp_path``; passphrases and values are made up.
 The ``admit`` and review subcommands are not called.
+
+After the review: all thirteen findings are repaired and no mark is left in this file, so the finding
+docstrings describe the defect as it was at commit 6ca2f51.
 """
 from __future__ import annotations
 
@@ -1148,7 +1151,6 @@ def test_pass_item7_spill_purge_and_merge_key_files_on_older_format_rows(command
     assert len(redacted) > 1 and not entry_there and chain
 
 
-@pytest.mark.xfail(strict=True, reason="E2-08")
 @pytest.mark.parametrize("command", ["redact-journal", "merge", "spill-purge"])
 def test_e2_08_passphrase_protected_key_file_is_a_clean_refusal(command, tmp_path, monkeypatch, capsys, env):
     """Finding E2-08 (asserts the correct behaviour): a --redaction-key file that holds a
@@ -1224,7 +1226,6 @@ def test_control_e2_09_real_keys_are_accepted(tmp_path, monkeypatch, capsys, env
     assert run.rc == 0 and json.loads(run.out)["journal_valid"] is True
 
 
-@pytest.mark.xfail(strict=True, reason="E2-10")
 def test_e2_10_co_signed_redaction_after_an_unsigned_one_keeps_the_journal_verifying(tmp_path, monkeypatch, capsys, env):
     """Finding E2-10 (asserts the correct behaviour): after redact-journal without a key and then
     redact-journal with a key on rows of format 1-3 (each accepted or refused by the command), verify
