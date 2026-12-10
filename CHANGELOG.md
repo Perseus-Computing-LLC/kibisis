@@ -23,6 +23,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Formats 1 to 3 journals keep verifying and are not rewritten. A vault opened read-only that an older
   release wrote is read as it is: the columns and tables it lacks read as empty and the file's bytes do not
   change.
+- **Going back to 0.1.0a21 or earlier is not possible after one writable open.** A writable open assigns the
+  vault its `vault_id` and puts it under the meta MAC; an older release computes that MAC without it and
+  refuses the file (`the vault's meta MAC does not cover its integrity records`). A read-only open changes
+  nothing and the older release still opens the file afterwards. Copy the vault file before the first
+  writable open if a way back is needed.
 - `merge --dry-run` and the `conflicts` listing open read-only. `merge --dry-run` refuses a file that a
   writable open would first bring up to the current schema, and names what is pending.
 - The `conflicts` listing hides content labelled confidential unless `--show-content` is given, as the
