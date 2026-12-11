@@ -53,6 +53,8 @@ def _make_vault(db: Path, *, passphrase: str = PASS_A, content: str = MARKER, ke
 
 def _child_env(term: Optional[str]) -> Dict[str, str]:
     env = dict(os.environ, KIBISIS_PASSPHRASE=PASS_A, LANG="C.UTF-8", LC_ALL="C.UTF-8")
+    # The child imports kibisis the way this process does: CI runs from src/ without installing.
+    env["PYTHONPATH"] = os.pathsep.join(p for p in sys.path if p)
     env.pop("TERM", None)
     if term is not None:
         env["TERM"] = term

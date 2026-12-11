@@ -106,6 +106,8 @@ def _draw_under_pty(
     master, slave = pty.openpty()
     fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
     env = dict(os.environ, TERM="xterm", LANG="C.UTF-8", LC_ALL="C.UTF-8")
+    # The child imports kibisis the way this process does: CI runs from src/ without installing.
+    env["PYTHONPATH"] = os.pathsep.join(p for p in sys.path if p)
     proc = subprocess.Popen(
         [sys.executable, str(tmp_path / "child.py"), str(tmp_path / "spec.json")],
         stdin=slave, stdout=slave, stderr=slave, env=env, close_fds=True,

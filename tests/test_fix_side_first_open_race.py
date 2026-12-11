@@ -1,6 +1,6 @@
 """SIDE-12 and SIDE-13 (issue #57): several processes open the same new vault file at the same moment.
 
-Each round, OPENERS real processes (``subprocess`` with ``sys.executable`` and this process's environment)
+Each round, OPENERS real processes (``subprocess`` with ``sys.executable``, this process's environment and its import path)
 open one new file on a shared start signal. Before the repair some of them failed with
 ``OperationalError: database is locked`` (raised by ``PRAGMA journal_mode = WAL`` in ``_configure_db``,
 SIDE-12) and, rarely, with a ``VaultIntegrityError`` for a file nobody edited (SIDE-13).
@@ -45,7 +45,9 @@ def run_rounds(work: Path, mode: str, *, seconds: float = ROUND_SECONDS, max_rou
     children = [
         subprocess.Popen(
             [sys.executable, str(CHILD), str(work), str(index), mode, str(max_rounds)],
-            env=dict(os.environ), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            # The openers import kibisis the way this process does: CI runs from src/ without installing.
+            env=dict(os.environ, PYTHONPATH=os.pathsep.join(p for p in sys.path if p)),
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )
         for index in range(OPENERS)
     ]
