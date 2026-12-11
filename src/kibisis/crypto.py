@@ -313,9 +313,10 @@ def verify_tombstone_mac(
 
 
 #: ``vault_meta`` keys bound together by :func:`vault_meta_mac`, in the order they are encoded.
-#: ``verification_quorum`` joined the set after the first format 3 vaults were written; a meta MAC
-#: computed without it (:data:`VAULT_META_BOUND_KEYS_V1`) is accepted once and replaced by one that
-#: covers it the next time the vault is opened writable (see ``_verify_meta_mac``).
+#: ``VAULT_META_BOUND_KEYS_V1`` is the older six-key (pre-quorum) set that existed briefly before
+#: ``verification_quorum`` was bound; it is retained only so ``_verify_meta_mac`` can identify and
+#: refuse six-key meta MACs with a specific error (SIDE-03). Legacy six-key MACs are never accepted
+#: or re-signed.
 VAULT_META_BOUND_KEYS_V1 = ("integrity_format", "kdf_salt", "key_check", "journal_format_floor", "journal_anchored",
                             "term_index_format")
 VAULT_META_BOUND_KEYS = VAULT_META_BOUND_KEYS_V1 + ("verification_quorum",)

@@ -647,14 +647,13 @@ def test_control_every_vault_meta_key_written_is_bound_or_known_unbound():
     bound = set(VAULT_META_BOUND_KEYS) | set(VAULT_META_BOUND_OPTIONAL)
     # meta_mac is the MAC itself; search_index_format is SQLCipher-only (R5 verified): the known unbound pair
     assert written - bound == {"search_index_format", "meta_mac"}, written - bound
-    assert "quorum_dropped_from" in written and "quorum_dropped_from" in bound
+    assert "quorum_dropped_from" in bound
 
 
 def test_control_quorum_dropped_from_cannot_be_edited_or_deleted_under_a_full_set_mac(tmp_path):
     p = tmp_path / "v.sqlite"
-    legacy = R5._pinned(p, 3)
-    R5._restore_legacy_mac(p, legacy)
-    v = _open(p)  # drops the 3, records quorum_dropped_from = 3 under the full-set MAC
+    R5._with_signed_dropped_quorum(p, 3)
+    v = _open(p)
     assert v.quorum_dropped_from == 3 and v.verification_quorum_stored is None
     v.close()
     for edit in ("DELETE FROM vault_meta WHERE key = 'quorum_dropped_from'",
@@ -672,17 +671,12 @@ def test_control_quorum_dropped_from_cannot_be_edited_or_deleted_under_a_full_se
 
 
 @pytest.mark.parametrize("planted", ["quorum_dropped_from", "both"])
-def test_fixed_r6_4_a_planted_quorum_dropped_from_under_a_legacy_mac_is_dropped_and_logged(tmp_path, planted, caplog):
-    """Under a legacy (pre-quorum) MAC nothing binds ``quorum_dropped_from`` or ``verification_quorum``
-    (R6-4): both are untrusted, both are deleted (named in a WARNING) and the MAC is re-signed without
-    them. A planted ``quorum_dropped_from`` never becomes a floor and never blocks a pinning open that
-    names no quorum. The one floor the re-sign records is the R5-4 one: the dropped
-    ``verification_quorum`` alone (capped at that value, never the planted record), and its refusal
-    says the value was dropped, not that the vault was pinned at it."""
-    import logging
-
+def test_fixed_r6_4_a_planted_quorum_dropped_from_under_a_legacy_mac_is_refused(tmp_path, planted):
+    """R6-4, closed further by SIDE-03: putting back a legacy six-key MAC alongside planted
+    ``quorum_dropped_from`` (or both quorum keys) is refused on both writable and read-only opens
+    without modifying the file."""
     p = tmp_path / "v.sqlite"
-    v = _open(p)  # never pinned: the file has no verification_quorum, a full-set MAC
+    v = _open(p)
     v.remember("c", "k", "an agent fact", origin="model", author_id="mcp-agent")
     legacy = R5._v1_mac(v)
     v.close()
@@ -693,57 +687,18 @@ def test_fixed_r6_4_a_planted_quorum_dropped_from_under_a_legacy_mac_is_dropped_
         c.execute("INSERT INTO vault_meta (key, value) VALUES ('verification_quorum', '98')")
     c.commit()
     c.close()
-    with caplog.at_level(logging.WARNING, logger="kibisis.vault"):
-        v = _open(p)  # a server's open: legacy MAC accepted, the planted records dropped, re-signed without them
-    floor = 98 if planted == "both" else None
-    try:
-        assert v.quorum_dropped_from == floor  # never the planted 99
-        assert not v._meta_mac_legacy
-        assert v.verification_quorum_stored is None
-    finally:
-        v.close()
-    warned = [r.getMessage() for r in caplog.records if "not covered by the legacy meta MAC" in r.getMessage()]
-    assert any("quorum_dropped_from" in w and "99" in w for w in warned), warned
-    if planted == "both":
-        assert any("verification_quorum" in w and "98" in w for w in warned), warned
-    c = M._conn(p)
-    assert c.execute("SELECT count(*) FROM vault_meta WHERE key = 'verification_quorum'").fetchone()[0] == 0
-    stored_floor = c.execute("SELECT value FROM vault_meta WHERE key = 'quorum_dropped_from'").fetchone()
-    assert (stored_floor[0] if stored_floor else None) == (str(floor) if floor else None)
-    c.close()
-    v = _open(p, read_only=True)
-    assert v.quorum_dropped_from == floor
-    v.close()
-    if floor is None:
-        v = _open(p, pin_quorum=True)  # the person's verdict without the env is not refused
-        try:
-            assert v.verification_quorum_stored == v.verification_quorum
-        finally:
-            v.close()
-    else:
-        with pytest.raises(ConfigError, match="a stored verification quorum of 98 was dropped") as info:
-            _open(p, pin_quorum=True)
-        assert "99" not in str(info.value)
-        v = _open(p, verification_quorum=2, pin_quorum=True)  # any named quorum clears the floor
-        try:
-            assert v.quorum_dropped_from is None and v.verification_quorum_stored == 2
-        finally:
-            v.close()
+    before = _snap(p)
+    for ro in (False, True):
+        with pytest.raises(VaultIntegrityError, match="six-key"):
+            _open(p, read_only=ro)
+    assert _snap(p) == before
 
 
-def test_control_r5_4_a_pinned_quorum_dropped_under_a_legacy_mac_is_still_a_floor(tmp_path):
-    """The R5-4 floor survives R6-4: a quorum a person pinned (under the full-set MAC) that a legacy
-    re-sign then has to drop is kept as ``quorum_dropped_from`` under the new full-set MAC, and a
-    pinning open that names no quorum is refused until the person names it."""
+def test_control_r5_4_a_pinned_quorum_dropped_from_is_still_a_floor(tmp_path):
+    """The R5-4 floor still holds on vaults that already carry ``quorum_dropped_from`` under the
+    full-set MAC: a pinning open that names no quorum is refused until the person names it."""
     p = tmp_path / "v.sqlite"
-    v = _open(p, verification_quorum=3, pin_quorum=True)
-    v.remember("c", "k", "an agent fact", origin="model", author_id="mcp-agent")
-    legacy = R5._v1_mac(v)
-    v.close()
-    c = M._conn(p)
-    c.execute("UPDATE vault_meta SET value = ? WHERE key = 'meta_mac'", (legacy,))
-    c.commit()
-    c.close()
+    R5._with_signed_dropped_quorum(p, 3)
     v = _open(p)
     try:
         assert v.quorum_dropped_from == 3 and v.verification_quorum_stored is None

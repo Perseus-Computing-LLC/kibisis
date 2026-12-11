@@ -982,6 +982,13 @@ def _unassigned_read_only(tmp_path, kind):
         v.remember("doc", "k", "peer text", origin="user", author_id="op")
         v.close()
         return _open(p, None, read_only=True), p
+    raise AssertionError(f"unexpected kind: {kind}")
+
+
+def test_pass_item7_a_legacy_meta_mac_peer_is_refused_at_open(tmp_path):
+    """SIDE-03: a peer whose meta MAC covers only the legacy six-key set is refused on open (both
+    read-only and writable), so it can never enter a merge."""
+    p = tmp_path / "p.sqlite"
     v = _open(p, PB)
     v.remember("doc", "k", "peer text", origin="user", author_id="op")
     assert v._peek_vault_id()
@@ -989,10 +996,14 @@ def _unassigned_read_only(tmp_path, kind):
     v._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
     v.close()
     _edit(p, ("UPDATE vault_meta SET value = ? WHERE key = 'meta_mac'", (legacy_mac,)))
-    return _open(p, PB, read_only=True), p
+    before = _file_bytes(p)
+    for ro in (True, False):
+        with pytest.raises(VaultIntegrityError, match="six-key"):
+            _open(p, PB, read_only=ro)
+    assert _file_bytes(p) == before
 
 
-@pytest.mark.parametrize("kind", ["no stored id", "legacy-set meta MAC"])
+@pytest.mark.parametrize("kind", ["no stored id"])
 def test_pass_item7_an_unassigned_peer_leaves_nothing_behind(tmp_path, kind):
     """PASS (item 7): the peer is a read-only open that reports ``vault_id == 'unassigned'`` (a file with no
     stored id; a file whose meta MAC covers the legacy set only, so its stored id is not trusted). A dry

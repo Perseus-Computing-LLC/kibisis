@@ -687,8 +687,7 @@ class EntryIntegrityMixin:
 
     def _drop_keyless_policy_records(self, cursor: Any) -> List[str]:
         """In the adoption transaction of a salt-less file (R7-3): drop the ``vault_meta`` policy records
-        the file carries, since nobody signed them, exactly as the legacy-MAC re-sign drops them
-        (``_drop_untrusted_stored_quorum``). A planted ``verification_quorum`` would otherwise be
+        the file carries, since nobody signed them. A planted ``verification_quorum`` would otherwise be
         MAC-signed by this open as the vault's stored policy (above the default: every later plain open
         refused until the operator matches it; below it: adopted as a one-account quorum by the open the
         refusal suggests); a planted ``quorum_dropped_from`` would become a floor; a planted
@@ -1093,27 +1092,6 @@ class EntryIntegrityMixin:
             self._set_meta(cursor, "vault_id", str(uuid.uuid4()))
             self._write_meta_mac(cursor)
 
-    def _drop_unsigned_vault_id(self, cursor: Any) -> None:
-        """Drop a ``vault_id`` found beside a legacy meta MAC, before the re-sign.
-
-        The legacy set never covered ``vault_id``, and any copy of a vault's old legacy MAC stays
-        valid over the legacy set. Re-signing the stored id would turn a value the file's writer chose
-        into the vault's signed identity (the id peers keep their baselines and cursors under). The
-        row is dropped instead, as a stored quorum is, and ``_ensure_vault_id`` gives the vault a new
-        id under the full-set MAC. A vault that really carries a legacy MAC has no ``vault_id``: the
-        id was only ever written together with a full-set MAC.
-
-        ``journal_high_water`` is NOT handled here: it is still re-signed as stored, so a legacy MAC
-        put back over a lowered mark is accepted (SIDE-03, second half, open)."""
-        if self._meta("vault_id") is None:
-            return
-        logger.warning(
-            "%s: the meta MAC predates the vault_id, so the stored vault_id is not covered by it: dropped, and "
-            "the vault gets a new one. Peers that merged with this vault see it as a new vault",
-            self.db_path,
-        )
-        cursor.execute("DELETE FROM vault_meta WHERE key = 'vault_id'")
-
     def _write_meta_mac(self, cursor: Any) -> None:
         """Sign the bound ``vault_meta`` values as they stand now; every change to one of them ends here.
         Nothing is written for a vault without a passphrase: it has no secret to sign with."""
@@ -1122,17 +1100,11 @@ class EntryIntegrityMixin:
         self._set_meta(cursor, "meta_mac", vault_meta_mac(self._signing_key, self._meta_mac_fields()))
 
     def _verify_meta_mac(self) -> None:
-        """Refuse a keyed vault whose meta MAC is missing or does not cover the stored values.
+        """Refuse a keyed vault whose meta MAC is missing or does not cover the full bound key set.
 
-        A MAC written before ``verification_quorum`` was one of the bound values (the legacy set,
-        :data:`VAULT_META_BOUND_KEYS_V1`) is accepted once, logged at WARNING, and replaced by one over
-        the full set when the vault is open writable; a read-only open accepts it as it is. Such a MAC
-        never covered the stored quorum, and any pre-upgrade copy of it stays valid over the legacy set,
-        so no stored quorum is trusted while it holds, whatever its value (R3-AB4, R4-2): it is ignored
-        (``_stored_quorum``, which logs the value) and dropped before the re-sign
-        (``_drop_untrusted_stored_quorum``), so the new MAC never signs a value nobody signed. The
-        person loses nothing: the next review verdict run under their ``KIBISIS_VERIFICATION_QUORUM``
-        pins it again, under the full-set MAC.
+        Legacy six-key meta MACs (:data:`VAULT_META_BOUND_KEYS_V1`, written only by pre-quorum source
+        builds) never covered ``verification_quorum``, ``vault_id``, ``journal_high_water`` or
+        ``redaction_pubkey_pin`` and are refused on all open paths without modifying the file (SIDE-03).
         """
         # The MAC and the values it covers in one statement: see _meta_rows.
         fields = self._meta_rows(VAULT_META_BOUND_KEYS + VAULT_META_BOUND_OPTIONAL + ("meta_mac",))
@@ -1142,54 +1114,15 @@ class EntryIntegrityMixin:
         if hmac.compare_digest(str(stored), vault_meta_mac(self._signing_key, fields)):
             return
         if hmac.compare_digest(str(stored), vault_meta_mac(self._signing_key, fields, VAULT_META_BOUND_KEYS_V1)):
-            self._meta_mac_legacy = True
-            self._refuse_cosigning_under_legacy_mac()
-            if getattr(self, "read_only", False):
-                logger.warning(
-                    "%s: the meta MAC predates the bound verification quorum, so the stored quorum is not covered "
-                    "by it; re-signed at the next writable open",
-                    self.db_path,
-                )
-                return
-            logger.warning(
-                "%s: the meta MAC predates the bound verification quorum; a stored quorum is not covered by it and "
-                "is dropped, and the MAC is re-signed over the full set",
-                self.db_path,
+            raise VaultIntegrityError(
+                f"{self.db_path}: the vault's meta MAC uses the older six-key (pre-quorum) format, which "
+                "does not cover verification_quorum, vault_id, journal_high_water or redaction_pubkey_pin; "
+                "refusing to open. Legacy six-key meta MACs are no longer accepted or re-signed."
             )
-            with self._write_tx() as cursor:
-                self._drop_untrusted_stored_quorum(cursor)
-                self._drop_unsigned_vault_id(cursor)
-                self._write_meta_mac(cursor)
-            self._meta_mac_legacy = False  # what is stored now is what the new MAC covers
-            return
         raise VaultIntegrityError(
             f"{self.db_path}: the vault's meta MAC does not cover its integrity records (integrity format, "
             "salt, key check, journal floor, term index format or verification quorum were changed); refusing to open"
         )
-
-    def _refuse_cosigning_under_legacy_mac(self) -> None:
-        """Refuse a vault that holds a pinned redaction key or a co-signed redaction record under a
-        meta MAC over the legacy key set.
-
-        The legacy set never covered ``redaction_pubkey_pin``, and a copy of a vault's old legacy MAC
-        stays valid for as long as the six legacy values do. Re-signing would bind whatever pin the
-        file holds now, or its absence, so a file writer could remove the co-signing rule or point
-        it at another key. The stored quorum and ``vault_id`` are dropped in that position; a pin
-        cannot be dropped, because the records signed under it would then verify without it. A
-        vault that really carries a legacy MAC has neither a pin nor a signed record: both were only
-        ever written together with a full-set MAC.
-        """
-        pinned = self._meta(REDACTION_PUBKEY_META) is not None
-        signed = False
-        if self._table_exists("audit_redactions"):
-            signed = self._conn.execute(
-                "SELECT 1 FROM audit_redactions WHERE signature IS NOT NULL OR sig_scheme IS NOT NULL LIMIT 1"
-            ).fetchone() is not None
-        if pinned or signed:
-            raise VaultIntegrityError(
-                f"{self.db_path}: the vault's meta MAC is of the older form, which does not cover the redaction "
-                "co-signing key, yet the vault holds a pinned key or co-signed redaction records; refusing to open"
-            )
 
     def _upgrade_to_format_3(self) -> None:
         """Bring a format 2 vault (or a vault just migrated to 2) to format 3, in one transaction.

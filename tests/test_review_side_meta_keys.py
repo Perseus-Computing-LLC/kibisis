@@ -402,19 +402,19 @@ def _legacy_mac_of(path) -> str:
 
 
 def test_pass_side_legacy_mac_replay_drops_planted_quorum_rows(tmp_path, mode):
-    """Convention above: this check holds. With a legacy MAC value put back, a planted ``verification_quorum`` and
-    ``quorum_dropped_from`` are not signed: both rows are dropped before the re-sign."""
+    """Convention above: this check holds. Under SIDE-03 refusal, putting a legacy six-key MAC back with
+    planted ``verification_quorum`` and ``quorum_dropped_from`` rows is refused on both writable and
+    read-only opens without modifying the file."""
     path, _vid = _keyed(tmp_path)
     legacy = _legacy_mac_of(path)
     _edit(path, mode, "UPDATE vault_meta SET value = ? WHERE key = 'meta_mac'", (legacy,))
     _edit(path, mode, "INSERT OR REPLACE INTO vault_meta (key, value) VALUES ('verification_quorum', '1')")
     _edit(path, mode, "INSERT OR REPLACE INTO vault_meta (key, value) VALUES ('quorum_dropped_from', '1')")
-    v = _open(path)
-    try:
-        assert v._meta("verification_quorum") is None and v._meta("quorum_dropped_from") is None
-        assert v._meta("meta_mac") != legacy
-    finally:
-        v.close()
+    before = _rows(path, mode, "SELECT key, value FROM vault_meta ORDER BY key")
+    for ro in (False, True):
+        with pytest.raises(VaultIntegrityError, match="six-key"):
+            _open(path, read_only=ro)
+    assert _rows(path, mode, "SELECT key, value FROM vault_meta ORDER BY key") == before
 
 
 def test_pass_side_control_foreign_vault_id_is_refused_under_the_full_set_mac(tmp_path, mode):
@@ -492,7 +492,6 @@ def test_pass_side_control_journal_rollback_is_refused_under_the_full_set_mac(tm
         _append_is_accepted(path)
 
 
-@pytest.mark.xfail(strict=True, reason="SIDE-03: a replayed legacy meta MAC re-signs a lowered journal_high_water, so a rolled-back journal is continued")
 def test_side03_legacy_mac_replay_must_not_accept_a_rolled_back_journal(tmp_path, mode):
     """SIDE-03 (convention above). Same rollback as the control, plus the old legacy ``meta_mac`` value and a
     lowered ``journal_high_water``. Secure behaviour: the open or the next append is refused, as in the control."""

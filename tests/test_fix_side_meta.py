@@ -342,51 +342,35 @@ def test_fix_side02_the_meta_mac_check_of_release_0_1_0a21_refuses_a_vault_that_
 # SIDE-03: the legacy-MAC door, and vaults written by a release
 # ---------------------------------------------------------------------------------------------------------
 
-def test_fix_side03_a_legacy_mac_on_a_vault_without_later_records_is_still_accepted_and_re_signed(tmp_path, mode):
-    """What a vault that really carries a legacy MAC is: no ``vault_id``, no ``journal_high_water`` (both
-    were first written together with a full-set MAC). It opens as before, is re-signed over the full set, gets
-    its id under that MAC, and its journal verifies and takes the next append."""
+def test_fix_side03_a_legacy_six_key_mac_is_refused_on_all_open_paths(tmp_path, mode):
+    """SIDE-03 closed: a six-key (pre-quorum) meta MAC is refused on both writable and read-only opens,
+    even on a vault with no optional rows (no ``vault_id`` or ``journal_high_water``), and the file is
+    left untouched. No released Kibisis version ever wrote a six-key meta MAC (only source builds
+    between f6cde63 and 8df0e91)."""
     path, _vid = _keyed(tmp_path)
     legacy = _legacy_mac_of(path)
     _edit(path, mode, "DELETE FROM vault_meta WHERE key IN ('vault_id', 'journal_high_water')")
     _edit(path, mode, "UPDATE vault_meta SET value = ? WHERE key = 'meta_mac'", (legacy,))
-    v = _open(path)
-    try:
-        assert v._meta("meta_mac") == vault_meta_mac(v._signing_key, v._meta_mac_fields()) != legacy
-        assert uuid.UUID(v.vault_id).version == 4
-        assert v.get("doc", "k1").content == "value one"
-        v.remember("doc", "k2", "value two", origin="user", author_id="op")
-        assert v.verify_audit_chain()
-    finally:
-        v.close()
-    v = _open(path)
-    try:
-        assert v.get("doc", "k2").content == "value two" and v.verify_audit_chain()
-    finally:
-        v.close()
+    before = _rows(path, mode, "SELECT key, value FROM vault_meta ORDER BY key")
+    for ro in (False, True):
+        _refused(path, "six-key", read_only=ro)
+    assert _rows(path, mode, "SELECT key, value FROM vault_meta ORDER BY key") == before
 
 
-def test_fix_side03_a_legacy_mac_put_back_never_keeps_the_stored_vault_id(tmp_path, mode, caplog):
-    """Base: with the vault's old legacy MAC put back, the open re-signed whatever ``vault_id`` the file
-    held. Now: the stored id is dropped before the re-sign, whether it was replaced or not (the legacy MAC
-    covers neither), the drop is logged, and the vault gets a new id under the full-set MAC."""
-    base, vid = _keyed(tmp_path)
+def test_fix_side03_a_legacy_mac_put_back_with_a_vault_id_is_refused_and_never_resigned(tmp_path, mode):
+    """SIDE-03 closed: putting back a vault's legacy six-key MAC with either its original or a planted
+    ``vault_id`` is refused on both writable and read-only opens; nothing is dropped or re-signed."""
+    base, _vid = _keyed(tmp_path)
     legacy = _legacy_mac_of(base)
     for name, planted in (("kept", None), ("replaced", OTHER_ID)):
         path = _copy(base, tmp_path / f"legacy-{name}.sqlite")
         _edit(path, mode, "UPDATE vault_meta SET value = ? WHERE key = 'meta_mac'", (legacy,))
         if planted:
             _edit(path, mode, "UPDATE vault_meta SET value = ? WHERE key = 'vault_id'", (planted,))
-        caplog.clear()
-        with caplog.at_level(logging.WARNING, logger="kibisis"):
-            v = _open(path)
-        try:
-            assert v.vault_id not in (vid, OTHER_ID)
-            assert v._meta("meta_mac") == vault_meta_mac(v._signing_key, v._meta_mac_fields())
-            assert vault_meta_mac(v._signing_key, v._meta_mac_fields(), VAULT_META_BOUND_KEYS_V1) == legacy
-        finally:
-            v.close()
-        assert any("predates the vault_id" in r.getMessage() for r in caplog.records)
+        before = _rows(path, mode, "SELECT key, value FROM vault_meta ORDER BY key")
+        for ro in (False, True):
+            _refused(path, "six-key", read_only=ro)
+        assert _rows(path, mode, "SELECT key, value FROM vault_meta ORDER BY key") == before
 
 
 def test_fix_released_0_1_0a5_vault_opens_migrates_and_gets_its_id(tmp_path, mode):

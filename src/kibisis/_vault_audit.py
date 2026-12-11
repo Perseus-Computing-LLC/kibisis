@@ -939,12 +939,10 @@ class AuditJournalMixin:
 
     def _journal_high_water(self, *, trusted_only: bool = True) -> Optional[int]:
         """``vault_meta.journal_high_water`` of a keyed vault as an integer, or None when the vault is
-        not keyed, holds no mark, or (with ``trusted_only``) the mark is not covered by the meta MAC
-        (a legacy MAC never bound it, so it is unknown until the re-sign at the next writable open)."""
+        not keyed or holds no valid mark."""
         if not self._keyed:
             return None
-        if trusted_only and getattr(self, "_meta_mac_legacy", False):
-            return None
+        _ = trusted_only
         raw = self._meta("journal_high_water")
         if raw is None:
             return None
