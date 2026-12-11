@@ -418,7 +418,6 @@ class SQLiteMemoryVault(
         #: trailing NUL or space), as ``repr`` strings. Nothing reads such a row; it is reported here
         #: and logged at WARNING at every open (``_check_vault_meta``).
         self.vault_meta_stray_keys: List[str] = []
-        self._meta_mac_legacy = False  # True while the meta MAC verifies only over the pre-quorum key set
         if verification_quorum is None:
             from .config import parse_verification_quorum  # config imports this module
 
@@ -1825,14 +1824,7 @@ class SQLiteMemoryVault(
             )
 
     def _stored_quorum(self) -> Optional[int]:
-        """The quorum ``vault_meta`` holds, or None when there is none (or it is not a positive integer).
-
-        While the meta MAC verifies only over the legacy key set (:attr:`_meta_mac_legacy`) the stored
-        value was never signed, so it is not evidence of anything, whatever it is: a file writer can
-        lower a quorum a person pinned above the default to the default itself (R4-2), not only below
-        it (R3-AB4). It is reported as None, logged at WARNING with the value, and dropped before the
-        MAC is re-signed (``_drop_untrusted_stored_quorum``); the next review verdict re-pins it.
-        """
+        """The quorum ``vault_meta`` holds, or None when there is none (or it is not a positive integer)."""
         try:
             stored_raw = self._meta("verification_quorum")
         except sqlcipher3.OperationalError:
@@ -1844,14 +1836,6 @@ class SQLiteMemoryVault(
         except (TypeError, ValueError):
             return None
         if stored < 1:
-            return None
-        if self._meta_mac_legacy:
-            logger.warning(
-                "%s: the stored verification quorum %d is not covered by the meta MAC (it predates the bound quorum), "
-                "so it is not trusted: the value is ignored and dropped at the next writable open; a review verdict "
-                "run under KIBISIS_VERIFICATION_QUORUM=%d pins it again",
-                self.db_path, stored, stored,
-            )
             return None
         return stored
 
@@ -1893,49 +1877,6 @@ class SQLiteMemoryVault(
         except (TypeError, ValueError):
             return None
         return value if value >= 1 else None
-
-    def _drop_untrusted_stored_quorum(self, cursor: Any) -> None:
-        """Before a legacy (pre-quorum) meta MAC is re-signed: remove every record the MAC never covered,
-        whatever its value, so the re-signed MAC never turns a value nobody signed into a signed one.
-        Under the legacy key set neither ``verification_quorum`` nor ``quorum_dropped_from`` was bound
-        (:data:`~kibisis.crypto.VAULT_META_BOUND_KEYS_V1`), so BOTH are untrusted and both are deleted
-        (R5-4, R6-4): a stored ``quorum_dropped_from`` is never read as a floor here, since a file writer
-        with a pre-quorum copy of the MAC could have planted it. A dropped ``verification_quorum`` above
-        the default is then kept as ``quorum_dropped_from`` (under the full-set MAC): not as a quorum
-        (nobody signed it) but as a floor for the next pinning open that names no quorum, so a person's
-        pinned 3 cannot be turned into the default by their own later verdict run without
-        ``KIBISIS_VERIFICATION_QUORUM``. The floor can only raise the bar that open must clear, never
-        lower it, and any named quorum clears it. Called by ``_verify_meta_mac`` under
-        ``_meta_mac_legacy``."""
-        planted_floor = self._meta("quorum_dropped_from")
-        if planted_floor is not None:
-            logger.warning(
-                "%s: vault_meta.quorum_dropped_from = %r is not covered by the legacy meta MAC, so it is not a floor "
-                "anybody recorded: dropped before the MAC is re-signed",
-                self.db_path, planted_floor,
-            )
-            cursor.execute("DELETE FROM vault_meta WHERE key = 'quorum_dropped_from'")
-            self.quorum_dropped_from = None
-        if self._stored_quorum() is None and self._meta("verification_quorum") is not None:
-            raw = self._meta("verification_quorum")
-            try:
-                dropped = int(bytes(raw).decode("ascii") if isinstance(raw, (bytes, memoryview)) else raw)
-            except (TypeError, ValueError):
-                dropped = 0
-            logger.warning(
-                "%s: vault_meta.verification_quorum = %r is not covered by the legacy meta MAC: dropped before the "
-                "MAC is re-signed%s",
-                self.db_path, raw,
-                f"; kept as a floor (quorum_dropped_from = {dropped}) for a pinning open that names no quorum"
-                if dropped > DEFAULT_VERIFICATION_QUORUM else "",
-            )
-            cursor.execute("DELETE FROM vault_meta WHERE key = 'verification_quorum'")
-            # Only a value above the default is worth a floor: a pinning open never pins below the default,
-            # so a dropped 1 or 2 (the forged lowering R2-B4 is about) is simply gone. The floor is the
-            # dropped quorum alone: the planted record above never feeds it.
-            if dropped > DEFAULT_VERIFICATION_QUORUM:
-                self._set_meta(cursor, "quorum_dropped_from", str(dropped))
-                self.quorum_dropped_from = dropped
 
     def _persist_verification_quorum(self) -> None:
         """Adopt the stored quorum, compare it with the process's, and store it only from a pinning open.

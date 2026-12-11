@@ -598,55 +598,40 @@ def test_control_file_writer_cannot_make_a_full_set_mac_legacy_by_editing(tmp_pa
                 _open(tmp_path / "e.sqlite", read_only=ro)
 
 
-def test_control_legacy_mac_on_a_pinned_3_vault_drops_the_quorum_and_the_env_repins_it(tmp_path, caplog):
+def _with_signed_dropped_quorum(p, dropped: int):
+    """Create a vault carrying ``quorum_dropped_from = dropped`` under the full-set meta MAC (the
+    state left by an earlier release before SIDE-03 closed the legacy-MAC door)."""
+    v = _open(p)
+    v.remember("c", "k", "an agent fact", origin="model", author_id="mcp-agent")
+    with v._write_tx() as cursor:
+        v._set_meta(cursor, "quorum_dropped_from", str(dropped))
+        v._write_meta_mac(cursor)
+    v.close()
+
+
+def test_control_legacy_mac_on_a_pinned_3_vault_is_refused(tmp_path):
+    """SIDE-03: restoring a legacy six-key MAC on a vault is refused on both read-only and writable
+    opens without changing the file."""
     p = tmp_path / "v.sqlite"
     legacy = _pinned(p, 3)
     _restore_legacy_mac(p, legacy)
     digest = _file_digest(p)
-    ro = _open(p, read_only=True)  # read-only: ignored, not re-signed, nothing written
-    try:
-        assert ro.verification_quorum_stored is None and ro.verification_quorum == vault_module.DEFAULT_VERIFICATION_QUORUM
-        assert ro._meta("verification_quorum") == "3"
-    finally:
-        ro.close()
+    for ro in (True, False):
+        with pytest.raises(VaultIntegrityError, match="six-key"):
+            _open(p, read_only=ro)
     assert _file_digest(p) == digest
-    caplog.clear()
-    v = _open(p)  # writable, naming no quorum: dropped, re-signed over the full set with no quorum
-    try:
-        assert v.verification_quorum_stored is None
-        assert v._meta("verification_quorum") is None
-        assert v._meta("meta_mac") == vault_meta_mac(v._signing_key, v._meta_mac_fields())
-        assert v._meta_mac_legacy is False
-        from kibisis.review import _quorum_line
-        assert "default until a verdict pins it" in _quorum_line(v)
-    finally:
-        v.close()
-    assert any("not covered by the meta MAC" in r.message and "3" in r.message for r in caplog.records)
-    for ro in (False, True):  # every later open: full-set MAC, nothing stored
-        v = _open(p, read_only=ro)
-        try:
-            assert v.verification_quorum_stored is None and v._meta_mac_legacy is False
-        finally:
-            v.close()
-    v = _open(p, verification_quorum=3, pin_quorum=True)  # the operator's verdict under their env re-pins
-    try:
-        assert v.verification_quorum_stored == 3
-    finally:
-        v.close()
 
 
-def test_fixed_r5_4_after_a_legacy_mac_restore_a_verdict_run_without_the_env_cannot_pin_lower(tmp_path):
-    """R5-4. The drop records ``quorum_dropped_from = 3`` under the full-set MAC. A later pinning
-    open that names no quorum would pin the default 2, below it: refused (ConfigError naming the 3
-    and the env to set). Non-pinning opens run as before. A pinning open under the env re-pins 3
-    and clears the record; a pinning open that names a LOWER quorum explicitly is allowed (the
-    person said so) and clears it too. A file writer cannot remove or lower the record: both MAC
-    checks fail."""
+def test_fixed_r5_4_a_signed_quorum_dropped_from_floor_blocks_unnamed_lower_pin(tmp_path):
+    """R5-4. A vault that already carries ``quorum_dropped_from = 3`` under the full-set MAC refuses a
+    later pinning open that names no quorum (ConfigError naming the 3 and the env to set). Non-pinning
+    opens run as before. A pinning open under the env re-pins 3 and clears the record; a pinning open
+    that names a LOWER quorum explicitly is allowed (the person said so) and clears it too. A file
+    writer cannot remove or lower the record: the full-set MAC check fails."""
     from kibisis.config import ConfigError
     p = tmp_path / "v.sqlite"
-    legacy = _pinned(p, 3)
-    _restore_legacy_mac(p, legacy)
-    v = _open(p)  # any writable open: the 3 is dropped, and recorded
+    _with_signed_dropped_quorum(p, 3)
+    v = _open(p)
     try:
         assert v.verification_quorum_stored is None and v.quorum_dropped_from == 3
         assert v._meta("quorum_dropped_from") == "3"
@@ -691,8 +676,7 @@ def test_fixed_r5_4_after_a_legacy_mac_restore_a_verdict_run_without_the_env_can
         v.close()
     # naming a lower quorum explicitly is the person's choice: allowed, record cleared
     p2 = tmp_path / "v2.sqlite"
-    _restore_legacy_mac(p2, _pinned(p2, 3))
-    _open(p2).close()
+    _with_signed_dropped_quorum(p2, 3)
     v = _open(p2, verification_quorum=2, pin_quorum=True)
     try:
         assert v.verification_quorum_stored == 2 and v.quorum_dropped_from is None
@@ -708,7 +692,8 @@ def test_control_every_vault_meta_key_written_is_under_the_mac_or_known_unbound(
             text = open(os.path.join(SRC, name), encoding="utf-8").read()
             written |= set(re.findall(r"_set_meta\(\w+,\s*\"(\w+)\"", text))
             written |= set(re.findall(r"INSERT (?:OR REPLACE )?INTO vault_meta \(key, value\) VALUES \('(\w+)'", text))
-    assert "kdf_salt" in written and "verification_quorum" in written and "quorum_dropped_from" in written
+    assert "kdf_salt" in written and "verification_quorum" in written
+    assert "quorum_dropped_from" in VAULT_META_BOUND_OPTIONAL
     unbound = written - set(VAULT_META_BOUND_KEYS) - set(VAULT_META_BOUND_OPTIONAL) - {"meta_mac"}
     # search_index_format governs the SQLCipher-only entry search index (a file writer cannot reach it
     # without the passphrase); anything else here is a finding.

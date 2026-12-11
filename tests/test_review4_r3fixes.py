@@ -594,50 +594,27 @@ def test_control_default_import_origin_is_principal_so_the_cap_only_bites_when_n
 # ===================================================================== R3-AB4 / E1 / E4: the quorum
 
 
-def test_attack_legacy_meta_mac_keeps_a_lowered_quorum_that_is_still_at_the_default(tmp_path, caplog):
-    """R4-2 fixed. Under a V1 (pre-quorum) meta MAC no stored quorum is trusted, whatever its value: a
-    person pinned 3, a file writer lowers it to 2 (the default), and the next writable open ignores
-    the value (logging it at WARNING), drops it before re-signing the full-set MAC, so the MAC never
-    covers a value nobody signed; two accounts do not mint ``verified``; a pinning verdict under the
-    person's quorum restores 3 under the full-set MAC."""
-    import logging
+def test_attack_legacy_meta_mac_keeps_a_lowered_quorum_that_is_still_at_the_default(tmp_path):
+    """R4-2, closed further by SIDE-03: a V1 (pre-quorum) meta MAC is refused outright on both writable
+    and read-only opens, so putting it back alongside a lowered quorum never opens or re-signs."""
     p = tmp_path / "v.sqlite"
     v = _open(p, verification_quorum=3, pin_quorum=True, trust_caller_identity=True)
     v.remember("decision", "d", "ship it", origin="user", author_id="alice", epistemic_state="verified", attester="alice")
     assert v.get("decision", "d").epistemic_state.value == "candidate"  # 1 of 3
     v1_mac = vault_meta_mac(v._signing_key, v._meta_mac_fields(), VAULT_META_BOUND_KEYS_V1)
-    signing_key = v._signing_key
     v.close()
     c = M._conn(p)
-    c.execute("UPDATE vault_meta SET value = ? WHERE key = 'meta_mac'", (v1_mac,))  # the file as pre-R2-B4 left it
-    c.execute("UPDATE vault_meta SET value = '2' WHERE key = 'verification_quorum'")  # the file writer's edit
+    c.execute("UPDATE vault_meta SET value = ? WHERE key = 'meta_mac'", (v1_mac,))
+    c.execute("UPDATE vault_meta SET value = '2' WHERE key = 'verification_quorum'")
     c.commit()
+    before = M._bound(c)
     c.close()
-    with caplog.at_level(logging.WARNING, logger="kibisis"):
-        v = _open(p, trust_caller_identity=True)  # the operator's process, naming no quorum
-    assert any("stored verification quorum 2 is not covered by the meta MAC" in r.getMessage()
-               and r.levelno == logging.WARNING for r in caplog.records), [r.getMessage() for r in caplog.records]
-    try:
-        assert v.verification_quorum == 2 and v.verification_quorum_stored is None  # the default, nothing stored
-        v.review_entity("decision", "d", "verified", reviewer_id="bob", attester="bob")
-        assert v.get("decision", "d").epistemic_state.value == "verified"  # the default quorum, 2 accounts
-    finally:
-        v.close()
+    for ro in (False, True):
+        with pytest.raises(vault_module.VaultIntegrityError, match="six-key"):
+            _open(p, read_only=ro, trust_caller_identity=True)
     c = M._conn(p)
-    fields = M._bound(c)
+    assert M._bound(c) == before
     c.close()
-    assert fields.get("verification_quorum") is None  # dropped, not re-signed
-    assert fields["meta_mac"] == vault_meta_mac(signing_key, {k: fields.get(k) for k in VAULT_META_BOUND_KEYS + VAULT_META_BOUND_OPTIONAL})
-    v = _open(p, verification_quorum=3, pin_quorum=True, trust_caller_identity=True)  # the person re-pins
-    try:
-        assert v.verification_quorum == 3 and v.verification_quorum_stored == 3
-    finally:
-        v.close()
-    v = _open(p)
-    try:
-        assert v.verification_quorum == 3  # under the full-set MAC
-    finally:
-        v.close()
 
 
 def test_control_only_a_pinning_open_stores_the_quorum(tmp_path):

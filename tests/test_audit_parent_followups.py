@@ -79,22 +79,22 @@ def test_a_merge_that_carries_a_spill_purge_counts_the_protected_rows_it_left_cl
     va.close(), vb.close()
 
 
-def test_a_read_only_open_under_a_legacy_meta_mac_reports_no_vault_id(tmp_path: Path) -> None:
-    """Under a MAC that verifies only over the legacy key set the stored id is not signed: a
-    read-only open (which cannot re-sign) reports 'unassigned', not the unsigned id."""
+def test_a_read_only_open_under_a_legacy_meta_mac_is_refused(tmp_path: Path) -> None:
+    """SIDE-03: a meta MAC that verifies only over the legacy six-key set is refused on read-only
+    (and writable) opens rather than opened with an unsigned vault_id."""
+    import pytest
+    from kibisis._vault_crypto import VaultIntegrityError
     from kibisis.crypto import VAULT_META_BOUND_KEYS_V1, vault_meta_mac
 
     path = tmp_path / "v.sqlite"
     v = _vault(path)
-    real_id = v.vault_id
+    _ = v.vault_id
     fields = v._meta_mac_fields()
     legacy = vault_meta_mac(v._signing_key, fields, VAULT_META_BOUND_KEYS_V1)
     with v._write_tx() as cursor:
         cursor.execute("DELETE FROM vault_meta WHERE key = 'verification_quorum'")
         cursor.execute("UPDATE vault_meta SET value = ? WHERE key = 'meta_mac'", (legacy,))
     v._conn.close()
-    ro = _vault(path, read_only=True)
-    assert ro._meta_mac_legacy is True  # control: the legacy path was taken
-    assert ro._meta("vault_id") == real_id  # control: the row is still in the file
-    assert ro.vault_id == "unassigned"
-    ro.close()
+    for ro in (True, False):
+        with pytest.raises(VaultIntegrityError, match="six-key"):
+            _vault(path, read_only=ro)

@@ -188,63 +188,29 @@ def _bound(c):
     return {r["key"]: r["value"] for r in c.execute("SELECT key, value FROM vault_meta").fetchall()}
 
 
-def test_attack_r2b4_legacy_v1_meta_mac_re_signs_an_attacker_quorum(tmp_path, caplog):
-    """R3-AB4 fixed. A meta MAC over the legacy key set (``VAULT_META_BOUND_KEYS_V1``) never covered
-    ``verification_quorum``, so a pre-R2-B4 copy of a file's ``meta_mac`` (a backup; the signing key
-    stands in for it here) plus ``verification_quorum = 1`` used to be adopted and re-signed under the
-    full set. Now the stored quorum is not trusted while only the V1 MAC verifies: a value below the
-    default is ignored (the process runs with the default 2), dropped before the re-sign, and logged
-    at WARNING; the next open sees a full-set MAC over a file with no stored quorum. The vault was
-    created with quorum 2 pinned."""
-    import logging
-
-    from kibisis.crypto import VAULT_META_BOUND_KEYS
-
+def test_attack_r2b4_legacy_v1_meta_mac_re_signs_an_attacker_quorum(tmp_path):
+    """R3-AB4, closed further by SIDE-03: a meta MAC over the legacy six-key set
+    (``VAULT_META_BOUND_KEYS_V1``) is refused outright on both read-only and writable opens, so
+    restoring an older V1 MAC alongside a forged ``verification_quorum = 1`` cannot open or re-sign."""
     p = tmp_path / "v.sqlite"
     v = SQLiteMemoryVault(str(p), passphrase=PASS, auto_gate=False, verification_quorum=2, pin_quorum=True)
     v.remember("decision", "d", "ship it", origin="user", author_id="alice", epistemic_state="verified")
     assert v.get("decision", "d").epistemic_state == "candidate"  # 1 of 2
-    # The MAC such a file carried before R2-B4 (the signing key only stands in for the backup copy).
     v1_mac = vault_meta_mac(v._signing_key, v._meta_mac_fields(), VAULT_META_BOUND_KEYS_V1)
-    signing_key = v._signing_key
     v.close()
     c = _conn(p)
     assert c.execute("SELECT value FROM vault_meta WHERE key='verification_quorum'").fetchone()[0] == "2"
     c.execute("UPDATE vault_meta SET value = ? WHERE key = 'meta_mac'", (v1_mac,))
     c.execute("UPDATE vault_meta SET value = '1' WHERE key = 'verification_quorum'")
     c.commit()
+    before = _bound(c)
     c.close()
-    with caplog.at_level(logging.WARNING, logger="kibisis"):
-        v = SQLiteMemoryVault(str(p), passphrase=PASS, auto_gate=False)  # names no quorum
-    assert any("predates the bound verification quorum" in r.getMessage() and r.levelno == logging.WARNING
-               for r in caplog.records), [r.getMessage() for r in caplog.records]
-    assert any("not covered by the meta MAC" in r.getMessage() and " 1 " in r.getMessage()
-               and r.levelno == logging.WARNING for r in caplog.records)  # the dropped value is named
-    try:
-        assert v.verification_quorum == 2 and v.verification_quorum_stored is None  # the forged 1 was ignored
-        v.remember("decision", "e", "single attestation does not mint verified", origin="user", author_id="bob",
-                   epistemic_state="verified")
-        assert v.get("decision", "e").epistemic_state == "candidate"
-    finally:
-        v.close()
+    for ro in (False, True):
+        with pytest.raises(vault_module.VaultIntegrityError, match="six-key"):
+            SQLiteMemoryVault(str(p), passphrase=PASS, auto_gate=False, read_only=ro)
     c = _conn(p)
-    fields = _bound(c)
+    assert _bound(c) == before
     c.close()
-    # The forged quorum is gone, and the re-signed MAC is a full-set MAC over the file as it now stands.
-    assert "verification_quorum" not in fields
-    assert fields["meta_mac"] == vault_meta_mac(signing_key, {k: fields.get(k) for k in VAULT_META_BOUND_KEYS + VAULT_META_BOUND_OPTIONAL})
-    v = SQLiteMemoryVault(str(p), passphrase=PASS, auto_gate=False)
-    try:
-        assert v.verification_quorum == 2 and v.verification_quorum_stored is None
-    finally:
-        v.close()
-    # Restoring the forged row under the new MAC is an integrity failure, as for any bound value.
-    c = _conn(p)
-    c.execute("INSERT INTO vault_meta (key, value) VALUES ('verification_quorum', '1')")
-    c.commit()
-    c.close()
-    with pytest.raises(vault_module.VaultIntegrityError, match="meta MAC"):
-        SQLiteMemoryVault(str(p), passphrase=PASS, auto_gate=False)
 
 
 def test_control_r2b4_quorum_edit_under_a_full_set_mac_is_refused(tmp_path):

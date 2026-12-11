@@ -192,13 +192,7 @@ class MergeMixin:
     """Symmetric 3-way merge and conflict resolution methods mixed into SQLiteMemoryVault."""
 
     def _peek_vault_id(self: Any) -> Optional[str]:
-        """The stored ``vault_id``, or None when none has been assigned (reads only).
-
-        While the meta MAC verifies only over the legacy key set the stored id is not covered by it
-        (a read-only open cannot re-sign), so it is reported as not assigned: a file writer could
-        otherwise name the vault as any peer's."""
-        if getattr(self, "_meta_mac_legacy", False):
-            return None
+        """The stored ``vault_id``, or None when none has been assigned (reads only)."""
         existing = self._meta("vault_id")
         return str(existing) if existing else None
 
