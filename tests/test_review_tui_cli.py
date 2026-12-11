@@ -55,10 +55,24 @@ def _child_env(term: Optional[str]) -> Dict[str, str]:
     env = dict(os.environ, KIBISIS_PASSPHRASE=PASS_A, LANG="C.UTF-8", LC_ALL="C.UTF-8")
     # The child imports kibisis the way this process does: CI runs from src/ without installing.
     env["PYTHONPATH"] = os.pathsep.join(p for p in sys.path if p)
+    # Python 3.13 and later colour a traceback written to a terminal; the tests look for its plain text.
+    env["PYTHON_COLORS"] = "0"
     env.pop("TERM", None)
     if term is not None:
         env["TERM"] = term
     return env
+
+
+_TERMIOS_FIELDS = ("iflag", "oflag", "cflag", "lflag", "ispeed", "ospeed", "cc")
+
+
+def _terminal_modes(fd: int) -> List[Any]:
+    """The terminal attributes, with PENDIN left out of the local flags. PENDIN is not a mode a program
+    sets: a BSD kernel (macOS) raises it itself when a terminal goes back to canonical mode and clears it
+    at the next read, and nothing reads the slave side of this pty after the child has gone."""
+    attrs = termios.tcgetattr(fd)
+    attrs[3] &= ~getattr(termios, "PENDIN", 0)
+    return attrs
 
 
 def _tui_argv(db: Path) -> List[str]:
@@ -79,7 +93,7 @@ def _run_tui_on_pty(
     pty, the bytes written to the stdout pipe (if any) and whether the terminal modes were put back."""
     master, slave = pty.openpty()
     fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
-    before = termios.tcgetattr(slave)
+    before = _terminal_modes(slave)
     proc = subprocess.Popen(
         argv or _tui_argv(db), stdin=slave, stderr=slave,
         stdout=subprocess.PIPE if stdout_to_pipe else slave,
@@ -113,7 +127,10 @@ def _run_tui_on_pty(
     except subprocess.TimeoutExpired:
         proc.kill()
         proc.wait()
-    after = termios.tcgetattr(slave)
+    after = _terminal_modes(slave)
+    for name, was, now in zip(_TERMIOS_FIELDS, before, after):
+        if was != now:  # shown by pytest when a test on "restored" fails
+            print(f"terminal attribute {name} was {was!r} and is {now!r}")
     os.close(slave)
     os.close(master)
     piped = seen[proc.stdout.fileno()] if stdout_to_pipe else b""
