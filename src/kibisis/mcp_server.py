@@ -778,13 +778,17 @@ class KibisisMCPServer:
             }
         else:
             adoption = None
-        open_conflicts = 0
+        open_conflicts: Optional[int] = 0
+        conflicts_error: Optional[str] = None
         list_conflicts = getattr(self.vault, "list_merge_conflicts", None)
         if callable(list_conflicts):
             try:
                 open_conflicts = len(list_conflicts(status="open", scope=self.scope))
-            except Exception:
-                open_conflicts = 0
+            except Exception as exc:
+                # Not zero: the records could not be read or do not match the journal, which is a
+                # different answer from "no open conflicts". The class name only, never the text.
+                open_conflicts = None
+                conflicts_error = type(exc).__name__
         payload: Dict[str, Any] = {
             "status": "healthy",
             "keyless_adoption": adoption,
@@ -792,6 +796,7 @@ class KibisisMCPServer:
             "active_entities": sum(by_state.values()),
             "by_state": by_state,
             "open_merge_conflicts": open_conflicts,
+            "open_merge_conflicts_error": conflicts_error,
             "encryption": {
                 "whole_file": bool(getattr(self.vault, "_sqlcipher_active", False)),
                 "entry_key": bool(self.vault.passphrase),

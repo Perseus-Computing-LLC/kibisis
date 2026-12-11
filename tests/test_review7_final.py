@@ -342,11 +342,13 @@ def test_control_r7_forged_keyless_journal_is_chained_on_the_files_word_and_rows
 
 def test_control_r7_legacy_mac_key_set_differs_from_the_full_set_only_by_the_quorum_keys():
     """The full set binds the quorum; the full-set MAC also binds, while present, the dropped-quorum
-    floor, (R7-4) the journal high-water mark and the key derivation record of a vault created with
-    FIPS required. The legacy set never covered any of them."""
+    floor, (R7-4) the journal high-water mark, the key derivation record of a vault created with
+    FIPS required and (R8) the vault's merge identity. The legacy set never covered any of them."""
     from kibisis.crypto import VAULT_META_BOUND_KEYS, VAULT_META_BOUND_KEYS_V1, VAULT_META_BOUND_OPTIONAL
     assert set(VAULT_META_BOUND_KEYS) - set(VAULT_META_BOUND_KEYS_V1) == {"verification_quorum"}
-    assert set(VAULT_META_BOUND_OPTIONAL) == {"quorum_dropped_from", "journal_high_water", "subkey_kdf"}
+    assert set(VAULT_META_BOUND_OPTIONAL) == {
+        "quorum_dropped_from", "journal_high_water", "subkey_kdf", "vault_id", "redaction_pubkey_pin",
+    }
     assert set(VAULT_META_BOUND_KEYS_V1) <= set(VAULT_META_BOUND_KEYS)
     assert not set(VAULT_META_BOUND_OPTIONAL) & set(VAULT_META_BOUND_KEYS_V1)
 

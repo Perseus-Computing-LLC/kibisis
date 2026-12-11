@@ -15,7 +15,8 @@ import argparse
 import json
 import os
 import sys
-from typing import Optional, Tuple
+from pathlib import Path
+from typing import Any, Dict, Mapping, Optional, Tuple
 
 from .config import ConfigError, cli_refusal_text, default_db_path, open_vault, resolve_scope, validate_scope
 from ._operator import NotInteractive, account_identity, require_terminal
@@ -35,6 +36,138 @@ def __getattr__(name: str) -> str:
     raise AttributeError(name)
 
 __all__ = ["NotInteractive", "main"]
+
+#: Names a key file for the source vault of ``merge`` when it has its own passphrase.
+ENV_SOURCE_PASSPHRASE_FILE = "KIBISIS_SOURCE_PASSPHRASE_FILE"
+
+
+def _printable(text: object) -> str:
+    """``text`` with control and format characters shown as escapes, for a line on the terminal.
+
+    A path, a key or a conflict id can hold bytes the terminal would obey; a refusal or a question
+    that names one must not."""
+    return "".join(
+        ch if ch.isprintable() else ch.encode("unicode_escape").decode("ascii") for ch in str(text)
+    )
+
+
+def _missing_vault(db: Optional[str], which: str = "") -> Optional[str]:
+    """The refusal for a path that holds no vault file, or ``None`` when one is there.
+
+    ``tui``, ``conflicts`` and ``merge`` work on vaults that exist. Opening a mistyped path would
+    create an empty vault there, and its empty queue reads as "nothing to review"."""
+    resolved = db or default_db_path()
+    if resolved != ":memory:" and os.path.isfile(resolved):
+        return None
+    return f"refused{which}: no vault at {_printable(resolved)}; nothing was created"
+
+
+def _confirmed(question: str) -> bool:
+    """Ask on the terminal. Only the typed word ``yes`` confirms; Enter alone or end of input is no."""
+    try:
+        return input(question).strip().lower() == "yes"
+    except EOFError:
+        return False
+
+
+def _typed_incident(question: str) -> str:
+    """The incident id as the person typed it. End of input is an empty answer, which matches no id."""
+    try:
+        return input(question).strip()
+    except EOFError:
+        return ""
+
+
+def _read_redaction_key(path: Optional[str]) -> Optional[bytes]:
+    """The bytes of a ``--redaction-key`` file, parsed as soon as they are read.
+
+    ``OSError`` when the file cannot be read; ``ValueError`` when it does not hold a private signing
+    key this code signs with. The file is checked whether or not the rows named need a co-signature:
+    a wrong file must not end with "redacted" as if the key had taken part."""
+    if not path:
+        return None
+    data = Path(path).read_bytes()
+    from cryptography.exceptions import UnsupportedAlgorithm
+
+    from ._vault_audit import _redaction_pin_for_private
+
+    try:
+        _redaction_pin_for_private(data)
+    except (ValueError, UnsupportedAlgorithm):
+        raise ValueError(
+            "--redaction-key needs a PEM private signing key (ECDSA P-384 or Ed25519) that is not "
+            "passphrase-protected; the file given is not one. Nothing was changed"
+        ) from None
+    return data
+
+
+def _read_redaction_pubkey(path: Optional[str]) -> Optional[bytes]:
+    """The bytes of a ``--redaction-pubkey`` file, parsed as soon as they are read.
+
+    ``OSError`` when the file cannot be read; ``ValueError`` when it does not hold a public key this
+    code verifies co-signatures with, whatever the vault holds."""
+    if not path:
+        return None
+    data = Path(path).read_bytes()
+    from ._vault_audit import _redaction_pubkey_pin
+
+    if _redaction_pubkey_pin(data) is None:
+        raise ValueError(
+            "--redaction-pubkey needs a PEM public key (ECDSA P-384 or Ed25519); the file given is not one"
+        )
+    return data
+
+
+def _journal_problem(vault: SQLiteMemoryVault) -> Optional[str]:
+    """Why the journal does not verify (the text ``verify`` prints), or ``None`` when it does."""
+    if vault.verify_audit_chain():
+        return None
+    return str(getattr(vault, "last_chain_error", None) or "the journal does not verify")
+
+
+#: What the ``conflicts`` listing prints in place of content labelled confidential. The operator
+#: screen shows "(hidden: labelled confidential; press s to show)" for the same conflicts.
+_HIDDEN_CONTENT = "(hidden: labelled confidential; --show-content prints it)"
+
+
+def _labelled_confidential(metadata: Any) -> bool:
+    """The screen's rule (``tui._is_confidential``), copied: importing the screen needs curses."""
+    if not isinstance(metadata, dict):
+        return False
+    return str(metadata.get("sensitivity", "")).strip().lower() == "confidential"
+
+
+def _without_confidential_content(item: Mapping[str, Any]) -> Dict[str, Any]:
+    """One listed conflict with the content of its sides replaced by :data:`_HIDDEN_CONTENT` when a
+    side is labelled ``sensitivity: confidential``.
+
+    As on the screen, one labelled side hides the content of every side of that conflict: the sides
+    are versions of one entry, and the unlabelled version usually holds most of the labelled text.
+    Everything else (names, digests, labels, times) is listed as before."""
+    shown = dict(item)
+    sides = [side for side in ("local", "peer", "base") if isinstance(shown.get(side), dict)]
+    if not any(_labelled_confidential(shown[side].get("metadata")) for side in sides):
+        return shown
+    for side in sides:
+        if "content" in shown[side]:
+            shown[side] = {**shown[side], "content": _HIDDEN_CONTENT}
+    return shown
+
+
+class _RefusePassphraseOption(argparse.Action):
+    """``merge --source-passphrase``, ``--target-passphrase`` and ``--passphrase``: registered so that
+    the refusal is this fixed text and not the argument parser's "unrecognized arguments", which
+    repeats what followed the option. The option takes the rest of the command line, so the passphrase
+    a person typed after it is never looked at, whatever it starts with."""
+
+    def __call__(self, parser: argparse.ArgumentParser, namespace: Any, values: Any, option_string: Any = None) -> None:
+        parser.exit(
+            2,
+            "refused: merge takes no passphrase on the command line, where the process listing and the "
+            "shell history would show it. Name the source vault's key file with --source-passphrase-file "
+            f"or {ENV_SOURCE_PASSPHRASE_FILE}; the target vault's key file is named by "
+            "KIBISIS_PASSPHRASE_FILE. Nothing was changed\n",
+        )
 
 
 def _require_tty() -> None:
@@ -324,6 +457,7 @@ def _spill_purge(args: argparse.Namespace) -> int:
     import re
 
     from . import keys
+    from ._vault_spill import refuse_ids_that_hold_a_value
 
     try:
         require_terminal("spill-purge")
@@ -341,6 +475,22 @@ def _spill_purge(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
         return 2
+    refusal = _missing_vault(args.db)
+    if refusal:
+        # Before the open: a writable open of a mistyped path would create a vault there, and the
+        # purge of that empty vault would end with "after-check passed".
+        print(refusal, file=sys.stderr)
+        return 2
+    try:
+        # Read and parsed before the vault is opened and before any prompt: a key file that cannot be
+        # read or is not a signing key stops the command here, not after the values were typed.
+        redaction_key_bytes = _read_redaction_key(getattr(args, "redaction_key", None))
+    except OSError as exc:
+        print(f"refused: cannot read --redaction-key: {exc}", file=sys.stderr)
+        return 2
+    except ValueError as exc:
+        print(f"refused: {exc}", file=sys.stderr)
+        return 2
     try:
         scope = validate_scope(args.scope) if args.scope is not None else resolve_scope()
         vault = open_vault(args.db)
@@ -349,17 +499,29 @@ def _spill_purge(args: argparse.Namespace) -> int:
         return 2
     pending: Optional[str] = None
     try:
+        entries = [(category, key, scope) for category, key in (args.entry or [])]
+        missing = vault.spill_entries_not_found(entries)
+        if missing:
+            # Before anything is typed or purged: a mistyped name must not read as a completed purge.
+            names = ", ".join(_printable(f"{category}:{key} [scope={where}]") for category, key, where in missing)
+            print(f"refused: no entry {names}; nothing was purged and no evidence was written", file=sys.stderr)
+            return 2
         values = []
         for number in range(args.value):
             values.append(getpass.getpass(f"value {number + 1} of {args.value} (not shown, not stored): "))
         pattern = getpass.getpass("pattern (not shown, not stored): ") if args.pattern else None
+        author = re.sub(r"[^A-Za-z0-9._:@-]", "_", account_identity())[:128] or "operator"
+        # The typed values and the pattern against the two ids, before the question. The purge asks
+        # again with the values it locates in the vault (the content of named entries, what the
+        # pattern finds); it does not compare the pattern itself with the ids, the command does.
+        refuse_ids_that_hold_a_value(args.incident, author, values, pattern)
         print(f"vault {vault.db_path}  incident {args.incident}", file=sys.stderr)
         print(
             "This deletes every copy of the matched values in every scope, blocks them from being written "
             "again, and cannot be undone. Stop every other process that uses this vault first.",
             file=sys.stderr,
         )
-        if input("Type the incident id to continue: ").strip() != args.incident:
+        if _typed_incident("Type the incident id to continue: ") != args.incident:
             print("refused: incident id did not match; nothing was changed", file=sys.stderr)
             return 2
         new_passphrase = commit = source = None
@@ -372,13 +534,9 @@ def _spill_purge(args: argparse.Namespace) -> int:
                 pending, new_passphrase = keys.stage_keyfile_rotation(keyfile)
                 source = "keyfile"
                 commit = lambda: keys.commit_keyfile_rotation(keyfile)  # noqa: E731
-        author = re.sub(r"[^A-Za-z0-9._:@-]", "_", account_identity())[:128] or "operator"
-        redaction_key_bytes = (
-            Path(args.redaction_key).read_bytes() if getattr(args, "redaction_key", None) else None
-        )
         record = vault.spill_purge(
             incident_id=args.incident, author_id=author,
-            entries=[(category, key, scope) for category, key in (args.entry or [])],
+            entries=entries,
             values=values, pattern=pattern, new_passphrase=new_passphrase, passphrase_source=source,
             commit_passphrase_source=commit, dense_caches=args.dense_cache or [],
             evidence_path=args.evidence, origin="user",
@@ -427,21 +585,64 @@ def _redact_journal(args: argparse.Namespace) -> int:
     if not args.sequence:
         print("refused: pass at least one --sequence N to redact", file=sys.stderr)
         return 2
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", args.incident):
+        # The rule spill-purge enforces; the id becomes the key of a journal row.
+        print(
+            "refused: --incident must be 1 to 64 characters: letters, digits, '.', '_' or '-', "
+            "starting with a letter or digit",
+            file=sys.stderr,
+        )
+        return 2
+    refusal = _missing_vault(args.db)
+    if refusal:
+        # Before the open: a writable open of a mistyped path would create a vault there.
+        print(refusal, file=sys.stderr)
+        return 2
+    try:
+        # Read and parsed before the question: a key file that cannot be read, or that is not a
+        # signing key, stops the command here whatever the format of the rows named.
+        key_bytes = _read_redaction_key(args.redaction_key)
+    except OSError as exc:
+        print(f"refused: cannot read --redaction-key: {exc}", file=sys.stderr)
+        return 2
+    except ValueError as exc:
+        print(f"refused: {exc}", file=sys.stderr)
+        return 2
     try:
         vault = open_vault(args.db)
     except (ConfigError, EncryptionRequiredError, FipsRequiredError, ValueError, PermissionError) as exc:
         print(f"refused: {cli_refusal_text(exc)}", file=sys.stderr)
         return 2
     try:
+        # Both checks come before the question. A journal that does not verify is not changed further:
+        # the person is told why, as ``verify`` would tell them.
+        problem = _journal_problem(vault)
+        if problem is not None:
+            print(
+                f"refused: the audit journal of this vault does not verify ({problem}); nothing was changed",
+                file=sys.stderr,
+            )
+            return 2
+        named = sorted(set(args.sequence))
+        present = vault.journal_rows_named(named)
+        absent = [number for number in named if number not in present]
+        if absent:
+            print(
+                "refused: no journal row with sequence "
+                + ", ".join(str(number) for number in absent)
+                + "; nothing was changed",
+                file=sys.stderr,
+            )
+            return 2
+        already = [number for number in named if present[number]]
         print(
-            f"vault {vault.db_path}  incident {args.incident}  sequences {sorted(set(args.sequence))}",
+            f"vault {vault.db_path}  incident {args.incident}  sequences {named}",
             file=sys.stderr,
         )
-        if input("Type the incident id to redact these journal rows: ").strip() != args.incident:
+        if _typed_incident("Type the incident id to redact these journal rows: ") != args.incident:
             print("refused: incident id did not match; nothing was changed", file=sys.stderr)
             return 2
         author = re.sub(r"[^A-Za-z0-9._:@-]", "_", account_identity())[:128] or "operator"
-        key_bytes = Path(args.redaction_key).read_bytes() if args.redaction_key else None
         result = vault.redact_journal_rows(
             incident_id=args.incident,
             author_id=author,
@@ -457,10 +658,31 @@ def _redact_journal(args: argparse.Namespace) -> int:
         vault.close()
     print(
         f"redacted {len(result['redacted_sequences'])} row(s) "
-        f"(legacy={len(result['legacy_sequences'])}, event_sequence={result['event_sequence']})",
+        f"(legacy={len(result['legacy_sequences'])}, event_sequence={result['event_sequence']})"
+        + (
+            "; already redacted, left as they were: " + ", ".join(str(number) for number in already)
+            if already else ""
+        ),
         file=sys.stderr,
     )
     return 0
+
+
+def _source_env(args: argparse.Namespace) -> Optional[Mapping[str, str]]:
+    """The environment the source vault of ``merge`` is opened with, or ``None`` for the process's.
+
+    A source vault with its own passphrase gets it from a key file (``--source-passphrase-file`` or
+    ``KIBISIS_SOURCE_PASSPHRASE_FILE``), read with the checks every key file gets. There is no option
+    that takes the passphrase itself: it would sit in the process listing and the shell history."""
+    from . import keys
+
+    keyfile = args.source_passphrase_file or os.environ.get(ENV_SOURCE_PASSPHRASE_FILE) or None
+    if not keyfile:
+        return None
+    env = dict(os.environ)
+    env.pop(keys.ENV_VALUE, None)
+    env[keys.ENV_FILE] = keyfile
+    return env
 
 
 def _merge(args: argparse.Namespace) -> int:
@@ -474,20 +696,93 @@ def _merge(args: argparse.Namespace) -> int:
         except NotInteractive as exc:
             print(f"refused: {exc} (merge is run by a person at a terminal; use --dry-run to preview)", file=sys.stderr)
             return 3
+    for db, which in ((args.target, " (target)"), (args.source, " (source)")):
+        refusal = _missing_vault(db, which)
+        if refusal:
+            print(refusal, file=sys.stderr)
+            return 2
+    try:
+        # Read and parsed before either vault is opened: a file that is not a signing key stops the
+        # command here, whether or not the merge would come to co-sign anything.
+        key_bytes = _read_redaction_key(args.redaction_key)
+    except OSError as exc:
+        print(f"refused: cannot read --redaction-key: {exc}", file=sys.stderr)
+        return 2
+    except ValueError as exc:
+        print(f"refused: {exc}", file=sys.stderr)
+        return 2
+    source_env = _source_env(args)
+    source_hint = "" if source_env is not None else (
+        "; if the source vault has its own passphrase, name its key file with "
+        f"--source-passphrase-file or {ENV_SOURCE_PASSPHRASE_FILE}"
+    )
+
+    def older_file(label: str, db: str, env: Optional[Mapping[str, str]], hint: str) -> Optional[str]:
+        """Under --dry-run: the refusal for a vault that cannot be read, or that the first writable
+        open would upgrade; ``None`` when a writable open leaves its schema and vault_meta as they are.
+
+        The dry run itself needs writable handles (it works inside a write transaction that is rolled
+        back), and the first writable open of a file an older release wrote upgrades that file. So
+        each vault is asked first, on a read-only handle, whether a writable open would change it."""
+        try:
+            probe = open_vault(db, env=env, read_only=True)
+        except (ConfigError, EncryptionRequiredError, FipsRequiredError, ValueError, PermissionError, OSError) as exc:
+            return f"refused ({label}): {cli_refusal_text(exc)}{hint}"
+        try:
+            pending = probe.upgrade_pending()
+        finally:
+            probe.close()
+        if not pending:
+            return None
+        shown = "; ".join(pending[:6]) + (f"; and {len(pending) - 6} more" if len(pending) > 6 else "")
+        return (
+            f"refused ({label}): {_printable(db)} was written by an older release, and the first "
+            f"writable open upgrades the file ({shown}). --dry-run changes nothing, so it does not "
+            "open such a file. Nothing was changed. A merge without --dry-run, or any command "
+            "that writes to this vault, upgrades it; after that the dry run works."
+        )
+
+    if args.dry_run:
+        refusal = older_file("target", args.target, None, "")
+        if refusal:
+            print(refusal, file=sys.stderr)
+            return 2
     try:
         target = open_vault(args.target)
     except (ConfigError, EncryptionRequiredError, FipsRequiredError, ValueError, PermissionError) as exc:
         print(f"refused (target): {cli_refusal_text(exc)}", file=sys.stderr)
         return 2
+    if args.dry_run:
+        # Asked while the target is open for writing: when the source is refused, closing the target
+        # removes the -wal and -shm files the read-only look at the target left beside it.
+        try:
+            refusal = older_file("source", args.source, source_env, source_hint)
+        except BaseException:
+            target.close()
+            raise
+        if refusal:
+            target.close()
+            print(refusal, file=sys.stderr)
+            return 2
     try:
-        source = open_vault(args.source)
-    except (ConfigError, EncryptionRequiredError, FipsRequiredError, ValueError, PermissionError) as exc:
+        source = open_vault(args.source, env=source_env)
+    except (ConfigError, EncryptionRequiredError, FipsRequiredError, ValueError, PermissionError, OSError) as exc:
         target.close()
-        print(f"refused (source): {cli_refusal_text(exc)}", file=sys.stderr)
+        print(f"refused (source): {cli_refusal_text(exc)}{source_hint}", file=sys.stderr)
         return 2
     try:
+        if not args.dry_run and not args.yes:
+            # After both vaults opened, so the question names vaults this command can write to.
+            both = " and from the target into the source" if args.bidirectional else ""
+            print(
+                f"target {_printable(target.db_path)}  source {_printable(source.db_path)}\n"
+                f"This writes the source's entries into the target{both}. --dry-run shows what would change.",
+                file=sys.stderr,
+            )
+            if not _confirmed("Type yes to merge (Enter alone cancels): "):
+                print("refused: not confirmed; nothing was changed", file=sys.stderr)
+                return 2
         author = re.sub(r"[^A-Za-z0-9._:@-]", "_", account_identity())[:128] or "operator"
-        key_bytes = Path(args.redaction_key).read_bytes() if args.redaction_key else None
         if args.bidirectional:
             rep_t, rep_s = merge_vaults(
                 target, source, scope=args.scope, author_id=author, origin="user",
@@ -513,18 +808,37 @@ def _conflicts(args: argparse.Namespace) -> int:
     """Inspect or resolve open merge conflicts in a Kibisis vault."""
     import re
 
+    if args.resolve:
+        # Before the vault is opened: a resolution without a terminal touches nothing.
+        try:
+            require_terminal("conflicts --resolve")
+        except NotInteractive as exc:
+            print(f"refused: {exc} (conflict resolution is run by a person at a terminal)", file=sys.stderr)
+            return 3
+    refusal = _missing_vault(args.db)
+    if refusal:
+        print(refusal, file=sys.stderr)
+        return 2
     try:
-        vault = open_vault(args.db)
-    except (ConfigError, EncryptionRequiredError, FipsRequiredError, ValueError, PermissionError) as exc:
+        # Listing reads only: a read-only handle, so a file an older release wrote is not upgraded by
+        # a command that only prints. --resolve writes, and opens the vault as every writer does.
+        vault = open_vault(args.db, read_only=not args.resolve)
+    except (ConfigError, EncryptionRequiredError, FipsRequiredError, ValueError, PermissionError, OSError) as exc:
         print(f"refused: {cli_refusal_text(exc)}", file=sys.stderr)
         return 2
     try:
         if args.resolve:
-            try:
-                require_terminal("conflicts --resolve")
-            except NotInteractive as exc:
-                print(f"refused: {exc} (conflict resolution is run by a person at a terminal)", file=sys.stderr)
-                return 3
+            if not args.yes:
+                named = [c for c in vault.list_merge_conflicts(status=None) if c["conflict_id"] == args.resolve]
+                where = f" on {named[0]['scope']}/{named[0]['category']}:{named[0]['key']}" if named else ""
+                print(f"vault {_printable(vault.db_path)}", file=sys.stderr)
+                question = (
+                    f"Type yes to resolve conflict {_printable(args.resolve)}{_printable(where)} "
+                    f"with {args.decision} (Enter alone cancels): "
+                )
+                if not _confirmed(question):
+                    print("refused: not confirmed; nothing was changed", file=sys.stderr)
+                    return 2
             author = re.sub(r"[^A-Za-z0-9._:@-]", "_", account_identity())[:128] or "operator"
             res = vault.resolve_merge_conflict(
                 args.resolve,
@@ -537,6 +851,8 @@ def _conflicts(args: argparse.Namespace) -> int:
             print(json.dumps(res, indent=2, sort_keys=True))
         else:
             items = vault.list_merge_conflicts(status=None if args.all else "open", scope=args.scope)
+            if not args.show_content:
+                items = [_without_confidential_content(item) for item in items]
             print(json.dumps(items, indent=2, sort_keys=True))
     except (ValueError, PermissionError) as exc:
         print(f"refused: {cli_refusal_text(exc)}", file=sys.stderr)
@@ -547,23 +863,82 @@ def _conflicts(args: argparse.Namespace) -> int:
 
 
 def _tui(args: argparse.Namespace) -> int:
-    """Launch the zero-dependency interactive curses TUI for human-only housekeeping."""
-    from .tui import run_tui
-
+    """Start the curses operator screen (stdlib only) for the housekeeping only a person does."""
     try:
         require_terminal("tui")
     except NotInteractive as exc:
         print(f"refused: {exc} (tui is run by a person at a terminal)", file=sys.stderr)
         return 3
     try:
-        vault = open_vault(args.db)
-    except (ConfigError, EncryptionRequiredError, FipsRequiredError, ValueError, PermissionError) as exc:
+        from . import tui
+    except ImportError as exc:  # no curses module on this platform
+        print(f"refused: tui cannot run here: {exc}", file=sys.stderr)
+        return 2
+    try:
+        # stdout and the terminal type, before the vault is opened: a redirected or unusable
+        # terminal gets one line and the vault file is not touched.
+        tui.require_terminal("tui")
+    except NotInteractive as exc:
+        print(f"refused: {exc}", file=sys.stderr)
+        return 2
+    refusal = _missing_vault(args.db)
+    if refusal:
+        print(refusal, file=sys.stderr)
+        return 2
+    vault = None
+    try:
+        try:
+            # A person at a terminal recording verdicts: the quorum is pinned, as for the review commands.
+            vault = open_vault(args.db, pin_quorum=True)
+        except (ConfigError, EncryptionRequiredError, FipsRequiredError, ValueError, PermissionError) as exc:
+            print(f"refused: {cli_refusal_text(exc)}", file=sys.stderr)
+            return 2
+        try:
+            return tui.run_tui(vault, scope=args.scope)
+        except NotInteractive as exc:
+            print(f"refused: {exc}", file=sys.stderr)
+            return 2
+    except KeyboardInterrupt:
+        # Ctrl-C, or SIGINT from elsewhere. curses.wrapper has put the terminal back by the time the
+        # interrupt arrives here; each action of the screen is one transaction, so nothing is half
+        # written. No traceback: 130 is the exit status a shell reports for a command ended by SIGINT.
+        return 130
+    finally:
+        if vault is not None:
+            vault.close()
+
+
+def _verify(args: argparse.Namespace) -> int:
+    """Check the audit journal of a vault, read-only. Exit 0 when it verifies, 1 when it does not,
+    2 when the vault cannot be opened, or the key file cannot be read or is not a public key."""
+    path = args.db or default_db_path()
+    if not os.path.isfile(path):
+        print(f"error: no vault at {path}", file=sys.stderr)
+        return 2
+    redaction_pubkey = None
+    if args.redaction_pubkey:
+        try:
+            # Parsed as soon as it is read: a file that is not a public key this code verifies with is
+            # refused here, also when the vault holds no co-signed record the key would be used on.
+            redaction_pubkey = _read_redaction_pubkey(args.redaction_pubkey)
+        except OSError as exc:
+            print(f"refused: cannot read the public key file: {type(exc).__name__}", file=sys.stderr)
+            return 2
+        except ValueError as exc:
+            print(f"refused: {exc}", file=sys.stderr)
+            return 2
+    try:
+        vault = open_vault(path, read_only=True)
+    except Exception as exc:  # wrong or missing passphrase, not a vault, a refused integrity check
         print(f"refused: {cli_refusal_text(exc)}", file=sys.stderr)
         return 2
     try:
-        return run_tui(vault, scope=args.scope)
+        valid = bool(vault.verify_audit_chain(redaction_pubkey=redaction_pubkey))
+        problem = None if valid else str(vault.last_chain_error or "the journal does not verify")
     finally:
         vault.close()
+    print(json.dumps({"journal_valid": valid, "error": problem}, sort_keys=True))
+    return 0 if valid else 1
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -752,15 +1127,36 @@ def main(argv: list[str] | None = None) -> int:
     mg.add_argument("--scope", default=None, help="optional scope filter (default: all scopes)")
     mg.add_argument("--dry-run", action="store_true", help="preview merge actions and conflicts without writing")
     mg.add_argument(
+        "--yes", action="store_true",
+        help="do not ask before writing (the command still needs a terminal)",
+    )
+    mg.add_argument(
+        "--source-passphrase-file", default=None, metavar="PATH",
+        help="key file of the source vault when it has its own passphrase "
+             f"(default: ${ENV_SOURCE_PASSPHRASE_FILE}, else the target's key)",
+    )
+    mg.add_argument(
         "--redaction-key", default=None, metavar="PATH",
         help="optional PEM private key for co-signing legacy format 1-3 redactions triggered by spill propagation",
     )
+    for option in ("--source-passphrase", "--target-passphrase", "--passphrase"):
+        # Registered only to be refused with a fixed text (see _RefusePassphraseOption); not listed in
+        # the help, which names the key-file option.
+        mg.add_argument(
+            option, action=_RefusePassphraseOption, nargs=argparse.REMAINDER, default=argparse.SUPPRESS,
+            help=argparse.SUPPRESS,
+        )
     mg.set_defaults(func=_merge)
 
     cf = sub.add_parser("conflicts", help="list or resolve open R8 merge conflicts")
     cf.add_argument("--db", default=None, help="vault file (default: the configured vault)")
     cf.add_argument("--scope", default=None, help="optional scope filter")
     cf.add_argument("--all", action="store_true", help="include resolved conflicts too")
+    cf.add_argument(
+        "--show-content", action="store_true",
+        help="when listing: print the content of conflicts labelled sensitivity=confidential too "
+             "(without it that content is replaced by a note, as on the operator screen)",
+    )
     cf.add_argument("--resolve", default=None, metavar="CONFLICT_ID", help="resolve the named conflict")
     cf.add_argument(
         "--decision",
@@ -770,15 +1166,36 @@ def main(argv: list[str] | None = None) -> int:
     )
     cf.add_argument("--merged-content", default=None, help="replacement text when --decision edit_merged")
     cf.add_argument("--note", default=None, help="optional human resolution note")
+    cf.add_argument(
+        "--yes", action="store_true",
+        help="with --resolve: do not ask before writing (the command still needs a terminal)",
+    )
     cf.set_defaults(func=_conflicts)
 
     tu = sub.add_parser(
         "tui",
-        help="interactive curses TUI for human-only review queue, merge conflicts, and N2 redaction",
+        help="operator screen for the review queue, merge conflicts and journal redaction (a person runs it)",
     )
     tu.add_argument("--db", default=None, help="vault file (default: the configured vault)")
     tu.add_argument("--scope", default=None, help="optional scope filter")
     tu.set_defaults(func=_tui)
+
+    vf = sub.add_parser(
+        "verify",
+        help="check the audit journal: every link, every row's hash, the signed head and the redaction records "
+             "(read-only; SQLite may leave a -wal and a -shm file beside a vault in WAL mode)",
+        description="Check the audit journal of a vault: every link, every row's hash, the signed head and "
+                    "the redaction records. The vault is opened read-only and the vault file is not changed. "
+                    "SQLite may create an empty -wal file and a -shm file beside a vault in WAL mode and "
+                    "leave them there; the next command that writes to the vault removes them.",
+    )
+    vf.add_argument("--db", default=None, help="vault file (default: the configured vault)")
+    vf.add_argument(
+        "--redaction-pubkey", default=None, metavar="PATH",
+        help="PEM public key (ECDSA P-384 or Ed25519) that co-signed the redaction records of format 1-3 rows; "
+             "it must be the key the vault pinned at its first co-signed redaction",
+    )
+    vf.set_defaults(func=_verify)
 
     args = parser.parse_args(argv)
     return int(args.func(args))

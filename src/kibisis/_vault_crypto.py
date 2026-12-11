@@ -12,12 +12,14 @@ import hmac
 import json
 import logging
 import os
+import re
 import unicodedata
 import time
+import uuid
 from typing import Any, Dict, List, Optional, Tuple
 
 from . import fips as _fips
-from ._vault_audit import JOURNAL_FORMAT, _event_hash
+from ._vault_audit import JOURNAL_FORMAT, REDACTION_PUBKEY_META, _event_hash, _redaction_mac_v2
 from .crypto import (
     ENTRY_BINDING,
     ENTRY_SIGNATURE_PREFIX,
@@ -517,7 +519,10 @@ class EntryIntegrityMixin:
         on the file's word, R6-1). Shown by ``health`` and ``review list`` for as long as the event is
         the latest migration, since every adopted row is a candidate on nobody's word until a person
         reviews it. A read-only open with the opt-in (which demotes the rows in memory and writes
-        nothing, R6-3) reports its in-memory adoption with ``sequence`` None."""
+        nothing, R6-3) reports its in-memory adoption with ``sequence`` None.
+
+        Raises :class:`VaultIntegrityError` when that event is marked redacted (see
+        ``JOURNAL_PROTECTED_ACTIONS``): the notice is not dropped on the word of a column nothing signs."""
         view = getattr(self, "_keyless_adoption_view", None)
         if view:
             return dict(view)
@@ -530,6 +535,18 @@ class EntryIntegrityMixin:
             return None
         if row is None:
             return None
+        # A file written before the ``redacted`` column existed and opened read-only has no such
+        # column, and so no marked row: it is read as before.
+        has_flag = any(c[1] == "redacted" for c in self._conn.execute("PRAGMA table_info(audit_journal)"))
+        if has_flag and self._conn.execute(
+            "SELECT COALESCE(redacted, 0) FROM audit_journal WHERE sequence = ?", (row["sequence"],)
+        ).fetchone()[0]:
+            # A blanked event would read as "nothing was adopted". The redaction API never blanks a
+            # ``migrate`` event and the mark is not authenticated, so this is a changed file.
+            raise VaultIntegrityError(
+                f"{self.db_path}: journal row {int(row['sequence'])} of a protected action is marked redacted: "
+                "the journal was changed outside kibisis"
+            )
         try:
             meta = json.loads(row["metadata_json"] or "{}")
         except (TypeError, ValueError):
@@ -668,7 +685,7 @@ class EntryIntegrityMixin:
         except Exception:
             return None
 
-    def _drop_keyless_policy_records(self, cursor: Any) -> None:
+    def _drop_keyless_policy_records(self, cursor: Any) -> List[str]:
         """In the adoption transaction of a salt-less file (R7-3): drop the ``vault_meta`` policy records
         the file carries, since nobody signed them, exactly as the legacy-MAC re-sign drops them
         (``_drop_untrusted_stored_quorum``). A planted ``verification_quorum`` would otherwise be
@@ -677,8 +694,16 @@ class EntryIntegrityMixin:
         refusal suggests); a planted ``quorum_dropped_from`` would become a floor; a planted
         ``journal_high_water`` would refuse every append (R7-4). Each is logged at WARNING with its
         value. The person loses nothing: the next verdict run under their ``KIBISIS_VERIFICATION_QUORUM``
-        pins the quorum under the full-set MAC, and the head this adoption signs sets the mark."""
-        for name in ("verification_quorum", "quorum_dropped_from", "journal_high_water"):
+        pins the quorum under the full-set MAC, and the head this adoption signs sets the mark.
+
+        ``redaction_pubkey_pin`` is dropped the same way unless a stored redaction record carries a
+        signature that verifies under it: a pin no record was signed with would lock the redaction of
+        older journal rows behind a key the person never had. Returns the names dropped."""
+        dropped: List[str] = []
+        names = ["verification_quorum", "quorum_dropped_from", "journal_high_water"]
+        if self._meta(REDACTION_PUBKEY_META) is not None and not self._redaction_pin_vouched_for(cursor):
+            names.append(REDACTION_PUBKEY_META)
+        for name in names:
             planted = self._meta(name)
             if planted is None:
                 continue
@@ -688,7 +713,20 @@ class EntryIntegrityMixin:
                 self.db_path, name, planted,
             )
             cursor.execute("DELETE FROM vault_meta WHERE key = ?", (name,))
+            dropped.append(name)
+        # Rows under a key that is not text (#56) are read by nothing, and the keyed vault this adoption
+        # makes is refused while it holds one (_check_vault_meta). The adoption report names them
+        # (it was read before this runs); they are not carried into the keyed vault.
+        unread = cursor.execute("SELECT key, typeof(key) FROM vault_meta WHERE typeof(key) != 'text'").fetchall()
+        if unread:
+            logger.warning(
+                "%s: %d vault_meta row(s) stored under a key that is not text (%s) came from a file with no salt: "
+                "dropped before the adoption is signed",
+                self.db_path, len(unread), ", ".join(f"{r[0]!r} ({r[1]})" for r in unread),
+            )
+            cursor.execute("DELETE FROM vault_meta WHERE typeof(key) != 'text'")
         self.quorum_dropped_from = None
+        return dropped
 
     def _key_check_value(self) -> str:
         return hmac.new(self._signing_key, b"kibisis key check v2", hashlib.sha256).hexdigest()
@@ -942,8 +980,139 @@ class EntryIntegrityMixin:
 
     # --- vault_meta MAC (integrity format 3) ------------------------------------------------------------
 
+    #: The shape of every ``vault_meta`` key the library writes. A text key of another shape (upper
+    #: case, a trailing NUL or space) is read by nothing and is reported as a stray row.
+    _META_KEY_SHAPE = re.compile(r"[a-z0-9_]+")
+
+    def _check_vault_meta(self) -> None:
+        """Refuse a keyed vault whose ``vault_meta`` is not the table the library writes (#56).
+
+        The meta MAC covers values looked up by text key. It says nothing about the table itself, so
+        each of these left the MAC valid and changed what the vault did:
+
+        - the table recreated without its PRIMARY KEY: every ``INSERT OR REPLACE`` then added a row and
+          every read took the oldest one, so the signed journal high-water mark stopped moving;
+        - a row stored under a BLOB or NULL key: no text lookup and no uniqueness rule sees it as the
+          key it spells;
+        - a NULL value, which every reader takes for "no such record";
+        - a ``vault_id`` that is not the text of a UUID: the value is an identity and is never built
+          from another storage class.
+
+        Each is a :class:`VaultIntegrityError`. Rows under a text key the library never writes (an
+        upper-case name, a trailing NUL or space) are read by nothing; they are listed in
+        ``vault_meta_stray_keys`` and logged at WARNING, so they are reported instead of ignored.
+
+        Only a file that holds a ``kdf_salt`` is judged here. A file without one is not a keyed vault
+        yet: the keyless door refuses or adopts it and names its ``vault_meta`` rows, and the adoption
+        drops the rows under a key that is not text. A vault opened with no passphrase has no MAC and
+        nothing in its ``vault_meta`` is signed, so there is nothing to hold the table against.
+
+        Runs on the file as it is, before ``_init_schema``, so a refused file is not written to."""
+        self.vault_meta_stray_keys = []
+        if not self._table_exists("vault_meta"):
+            return
+        rows = self._conn.execute("SELECT key, typeof(key), typeof(value), value FROM vault_meta").fetchall()
+        if not any(r[0] == "kdf_salt" and r[1] == "text" and r[2] != "null" for r in rows):
+            return
+        columns = self._conn.execute("PRAGMA table_info(vault_meta)").fetchall()
+        primary = [r[1] for r in columns if r[5]]
+        if primary != ["key"]:
+            raise VaultIntegrityError(
+                f"{self.db_path}: vault_meta has no PRIMARY KEY on its key column (the table was recreated); "
+                "without it a record can be stored twice and the older one is read. Refusing to open; restore "
+                "the table before opening."
+            )
+        not_text = [f"{r[0]!r} ({r[1]})" for r in rows if r[1] != "text"]
+        if not_text:
+            raise VaultIntegrityError(
+                f"{self.db_path}: vault_meta holds {len(not_text)} row(s) under a key that is not text: "
+                f"{', '.join(not_text)}; the library stores every key as text. Refusing to open; remove the "
+                "row(s) before opening."
+            )
+        without_value = [str(r[0]) for r in rows if r[2] == "null"]
+        if without_value:
+            raise VaultIntegrityError(
+                f"{self.db_path}: vault_meta holds a NULL value under {', '.join(repr(k) for k in without_value)}; "
+                "the library never stores one. Refusing to open; restore the record(s) before opening."
+            )
+        for key, _key_type, value_type, value in rows:
+            if key != "vault_id":
+                continue
+            try:
+                canonical = value_type == "text" and str(uuid.UUID(value)) == value
+            except (ValueError, AttributeError, TypeError):
+                canonical = False
+            if not canonical:
+                raise VaultIntegrityError(
+                    f"{self.db_path}: vault_meta.vault_id is not the text of a UUID (stored as {value_type}); the "
+                    "vault's identity is never read from anything else. Refusing to open; restore the record "
+                    "before opening."
+                )
+        stray = sorted(repr(r[0]) for r in rows if not self._META_KEY_SHAPE.fullmatch(r[0]))
+        if stray:
+            self.vault_meta_stray_keys = stray
+            logger.warning(
+                "%s: vault_meta holds %d row(s) under a key the library never writes (%s); nothing reads them. "
+                "Remove them, or find out what wrote them",
+                self.db_path, len(stray), ", ".join(stray),
+            )
+
+    def _meta_rows(self, names: Tuple[str, ...]) -> Dict[str, Any]:
+        """The values stored under ``names`` (None where there is no row), read in ONE statement.
+
+        Read one by one, the values could come from two states of the file: another process commits a
+        bound value and the MAC over it together (every journal append moves the high-water mark), and
+        a check that read the MAC before that commit and a value after it failed for a vault nobody
+        edited (#57)."""
+        marks = ", ".join("?" for _ in names)
+        found: Dict[str, Any] = {}
+        for row in self._conn.execute(f"SELECT key, value FROM vault_meta WHERE key IN ({marks})", tuple(names)):
+            found.setdefault(row[0], row[1])  # the first row, as _meta reads it
+        return {name: found.get(name) for name in names}
+
     def _meta_mac_fields(self) -> Dict[str, Any]:
-        return {name: self._meta(name) for name in VAULT_META_BOUND_KEYS + VAULT_META_BOUND_OPTIONAL}
+        return self._meta_rows(VAULT_META_BOUND_KEYS + VAULT_META_BOUND_OPTIONAL)
+
+    def _ensure_vault_id(self) -> None:
+        """Give a keyed vault its ``vault_id`` at the first writable open, with the meta MAC over it in
+        the same transaction.
+
+        The id used to be made the first time ``vault.vault_id`` was read (in practice at the first
+        merge). Until then a raw copy of the file had no id either, each copy made up its own, and the
+        "same vault" refusal of a merge did not fire. Assigned here, every copy taken after the first
+        open carries the id.
+
+        Not done for a vault opened without a passphrase: it has no MAC to bind the id, and a
+        ``vault_meta`` row in a file with no salt makes the first open with a passphrase ask for
+        ``adopt_keyless``. Such a vault keeps getting its id when the property is first read."""
+        if not self._keyed or getattr(self, "read_only", False) or self._meta("vault_id") is not None:
+            return
+        with self._write_tx() as cursor:
+            if self._meta("vault_id") is not None:
+                return  # another process assigned it first
+            self._set_meta(cursor, "vault_id", str(uuid.uuid4()))
+            self._write_meta_mac(cursor)
+
+    def _drop_unsigned_vault_id(self, cursor: Any) -> None:
+        """Drop a ``vault_id`` found beside a legacy meta MAC, before the re-sign.
+
+        The legacy set never covered ``vault_id``, and any copy of a vault's old legacy MAC stays
+        valid over the legacy set. Re-signing the stored id would turn a value the file's writer chose
+        into the vault's signed identity (the id peers keep their baselines and cursors under). The
+        row is dropped instead, as a stored quorum is, and ``_ensure_vault_id`` gives the vault a new
+        id under the full-set MAC. A vault that really carries a legacy MAC has no ``vault_id``: the
+        id was only ever written together with a full-set MAC.
+
+        ``journal_high_water`` is NOT handled here: it is still re-signed as stored, so a legacy MAC
+        put back over a lowered mark is accepted (SIDE-03, second half, open)."""
+        if self._meta("vault_id") is None:
+            return
+        logger.warning(
+            "%s: the meta MAC predates the vault_id, so the stored vault_id is not covered by it: dropped, and "
+            "the vault gets a new one. Peers that merged with this vault see it as a new vault",
+            self.db_path,
+        )
+        cursor.execute("DELETE FROM vault_meta WHERE key = 'vault_id'")
 
     def _write_meta_mac(self, cursor: Any) -> None:
         """Sign the bound ``vault_meta`` values as they stand now; every change to one of them ends here.
@@ -965,14 +1134,16 @@ class EntryIntegrityMixin:
         person loses nothing: the next review verdict run under their ``KIBISIS_VERIFICATION_QUORUM``
         pins it again, under the full-set MAC.
         """
-        stored = self._meta("meta_mac")
+        # The MAC and the values it covers in one statement: see _meta_rows.
+        fields = self._meta_rows(VAULT_META_BOUND_KEYS + VAULT_META_BOUND_OPTIONAL + ("meta_mac",))
+        stored = fields.pop("meta_mac")
         if stored is None:
             raise VaultIntegrityError(f"{self.db_path}: the vault's meta MAC is missing; refusing to open")
-        fields = self._meta_mac_fields()
         if hmac.compare_digest(str(stored), vault_meta_mac(self._signing_key, fields)):
             return
         if hmac.compare_digest(str(stored), vault_meta_mac(self._signing_key, fields, VAULT_META_BOUND_KEYS_V1)):
             self._meta_mac_legacy = True
+            self._refuse_cosigning_under_legacy_mac()
             if getattr(self, "read_only", False):
                 logger.warning(
                     "%s: the meta MAC predates the bound verification quorum, so the stored quorum is not covered "
@@ -987,6 +1158,7 @@ class EntryIntegrityMixin:
             )
             with self._write_tx() as cursor:
                 self._drop_untrusted_stored_quorum(cursor)
+                self._drop_unsigned_vault_id(cursor)
                 self._write_meta_mac(cursor)
             self._meta_mac_legacy = False  # what is stored now is what the new MAC covers
             return
@@ -994,6 +1166,30 @@ class EntryIntegrityMixin:
             f"{self.db_path}: the vault's meta MAC does not cover its integrity records (integrity format, "
             "salt, key check, journal floor, term index format or verification quorum were changed); refusing to open"
         )
+
+    def _refuse_cosigning_under_legacy_mac(self) -> None:
+        """Refuse a vault that holds a pinned redaction key or a co-signed redaction record under a
+        meta MAC over the legacy key set.
+
+        The legacy set never covered ``redaction_pubkey_pin``, and a copy of a vault's old legacy MAC
+        stays valid for as long as the six legacy values do. Re-signing would bind whatever pin the
+        file holds now, or its absence, so a file writer could remove the co-signing rule or point
+        it at another key. The stored quorum and ``vault_id`` are dropped in that position; a pin
+        cannot be dropped, because the records signed under it would then verify without it. A
+        vault that really carries a legacy MAC has neither a pin nor a signed record: both were only
+        ever written together with a full-set MAC.
+        """
+        pinned = self._meta(REDACTION_PUBKEY_META) is not None
+        signed = False
+        if self._table_exists("audit_redactions"):
+            signed = self._conn.execute(
+                "SELECT 1 FROM audit_redactions WHERE signature IS NOT NULL OR sig_scheme IS NOT NULL LIMIT 1"
+            ).fetchone() is not None
+        if pinned or signed:
+            raise VaultIntegrityError(
+                f"{self.db_path}: the vault's meta MAC is of the older form, which does not cover the redaction "
+                "co-signing key, yet the vault holds a pinned key or co-signed redaction records; refusing to open"
+            )
 
     def _upgrade_to_format_3(self) -> None:
         """Bring a format 2 vault (or a vault just migrated to 2) to format 3, in one transaction.
@@ -1079,7 +1275,9 @@ class EntryIntegrityMixin:
         that no later ``tombstone_lifted`` event undid must still have its row (by category, key, value
         digest and scope) at no lower a class than the event journaled (``metadata.origin_class``). A row
         removed, edited or replaced by an older lower-class copy behind the vault's back raises
-        :class:`VaultIntegrityError`. Other journal actions are not consulted.
+        :class:`VaultIntegrityError`. Other journal actions are not consulted, except that a row of any
+        action in ``JOURNAL_PROTECTED_ACTIONS`` that is marked redacted raises the same error: those
+        rows are never redacted through the API, and the mark is not authenticated.
 
         A ``tombstone_lifted`` event names the row it removed. Events written by earlier releases from a
         lower-class lift (``_lift_lower_class_tombstones``) named the writer's entry instead and put the
@@ -1087,7 +1285,24 @@ class EntryIntegrityMixin:
         matched through the metadata so such vaults still open (R3-AB1): by the named ``category:key``
         when it differs from the event's own, and by the named scope whenever it differs from the
         event's (a global ``'*'`` row lifted by a write under the same ``category:key``, R4-3)."""
+        from ._vault_audit import JOURNAL_PROTECTED_ACTIONS
         from ._vault_review import ORIGIN_CLASSES, _class_rank
+
+        # The ``redacted`` column is under no hash or MAC, so it must not take an event out of this
+        # check. The redaction API refuses these actions; a flag on one was set outside kibisis.
+        protected = sorted(JOURNAL_PROTECTED_ACTIONS)
+        # A file written before the column existed and opened read-only has no marked row.
+        has_flag = any(c[1] == "redacted" for c in self._conn.execute("PRAGMA table_info(audit_journal)"))
+        flagged = self._conn.execute(
+            "SELECT sequence FROM audit_journal WHERE COALESCE(redacted, 0) != 0 "
+            f"AND action IN ({', '.join('?' for _ in protected)}) ORDER BY sequence ASC LIMIT 1",
+            protected,
+        ).fetchone() if has_flag else None
+        if flagged is not None:
+            raise VaultIntegrityError(
+                f"{self.db_path}: journal row {int(flagged['sequence'])} of a protected action is marked redacted: "
+                "the journal was changed outside kibisis"
+            )
 
         rows = self._conn.execute(
             "SELECT category, key, scope, value_sha256, canonical_sha256, origin_class, tombstone_mac "
@@ -1099,7 +1314,7 @@ class EntryIntegrityMixin:
         expected: Dict[Tuple[str, str, str, str], Tuple[int, Optional[str]]] = {}
         for ev in self._conn.execute(
             "SELECT sequence, action, category, key, scope, value_sha256, metadata_json FROM audit_journal "
-            "WHERE action IN ('tombstone', 'tombstone_lifted') AND COALESCE(redacted, 0) = 0 ORDER BY sequence ASC"
+            "WHERE action IN ('tombstone', 'tombstone_lifted') ORDER BY sequence ASC"
         ).fetchall():
             ident = (ev["category"], ev["key"], ev["value_sha256"], ev["scope"])
             try:
@@ -1353,7 +1568,34 @@ class EntryIntegrityMixin:
                     "upgrade it to integrity format 2, which would re-sign it. Verify and repair the journal first."
                 )
             prev_hash = "0" * 64
+            # A redacted row has no clear fields to hash again. A format 4 row keeps its commitments
+            # (its salt is gone) and is re-linked; an older row keeps the hash its redaction record
+            # names and only its link is rewritten. The records' MACs are re-issued below.
+            redacted_rows = {
+                int(r["sequence"]): r
+                for r in cursor.execute(
+                    "SELECT sequence, locator_commitment, value_commitment, meta_commitment FROM audit_journal "
+                    "WHERE redacted = 1"
+                ).fetchall()
+            }
             for ev in events:
+                if int(ev["sequence"]) in redacted_rows:
+                    if int(ev["format"] or 1) == 4:
+                        from ._vault_audit import _event_hash_v4
+
+                        kept = redacted_rows[int(ev["sequence"])]
+                        event_hash = _event_hash_v4(
+                            ev["sequence"], ev["timestamp"], ev["action"], ev["scope"], kept["locator_commitment"],
+                            kept["value_commitment"], prev_hash, ev["author_id"], kept["meta_commitment"],
+                        )
+                    else:
+                        event_hash = ev["event_hash"]
+                    cursor.execute(
+                        "UPDATE audit_journal SET prev_hash = ?, event_hash = ? WHERE sequence = ?",
+                        (prev_hash, event_hash, ev["sequence"]),
+                    )
+                    prev_hash = event_hash
+                    continue
                 value = keyed_value_digest(digest_key, ev["value_sha256"])
                 metadata = json.loads(ev["metadata_json"] or "{}")
                 if _rekey_metadata(metadata, digest_key) or value != ev["value_sha256"]:
@@ -1398,8 +1640,22 @@ class EntryIntegrityMixin:
                 # migrate event below checks that the head names the last row (R7-4). A keyless file's
                 # head was signed with the path-derived key; a salted file's with the passphrase's.
                 self._write_audit_head(cursor, int(events[-1]["sequence"]), prev_hash)
+            if redacted_rows:
+                # The redaction records of older rows were MAC'd under the key the chain verified
+                # with above; what they cover has not changed, so each gets the same MAC under this
+                # vault's key. A co-signature covers the same bytes and stays valid.
+                for seq, payload, _rec in self._redaction_record_payloads(cursor):
+                    cursor.execute(
+                        "UPDATE audit_redactions SET hmac_mac = ? WHERE sequence = ?",
+                        (_redaction_mac_v2(self._signing_key, payload), seq),
+                    )
+                counts["journal_events_redacted_kept"] = len(redacted_rows)
             if not was_keyed:
-                self._drop_keyless_policy_records(cursor)
+                if REDACTION_PUBKEY_META in self._drop_keyless_policy_records(cursor):
+                    counts["redaction_pin_dropped_from_keyless_vault"] = 1
+                # Merge records the keyless file wrote are whole entries in plain JSON that nothing
+                # vouches for: dropped, not sealed (a later merge holds the differences again).
+                counts["merge_records_dropped_from_keyless_vault"] = self._drop_unsealed_merge_records(cursor)
             self._record_audit_event(
                 cursor=cursor,
                 action="migrate",

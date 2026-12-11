@@ -327,7 +327,14 @@ VAULT_META_BOUND_KEYS = VAULT_META_BOUND_KEYS_V1 + ("verification_quorum",)
 #: open or append); one with it cannot lose or lower it without the signing key.
 #: ``subkey_kdf`` names how the vault's integrity keys come from the passphrase; only a vault created
 #: with FIPS required has it (see :mod:`kibisis.fips`).
-VAULT_META_BOUND_OPTIONAL = ("quorum_dropped_from", "journal_high_water", "subkey_kdf", "vault_id")
+#: ``redaction_pubkey_pin`` is the public key of the first co-signed journal redaction record; while
+#: it is present every such record must carry that key's signature (``_vault_audit``).
+VAULT_META_BOUND_OPTIONAL = ("quorum_dropped_from", "journal_high_water", "subkey_kdf", "vault_id",
+                             "redaction_pubkey_pin")
+#: The optional keys whose value the library itself stores as a BLOB. Their bytes are bound as the text
+#: they decode to, which is how every MAC over them was written. Any other optional key is stored as
+#: text or as an integer, and a BLOB under it is bound as a BLOB (see :func:`vault_meta_mac`).
+VAULT_META_OPTIONAL_STORED_AS_BLOB = ("subkey_kdf",)
 
 
 def vault_meta_mac(signing_key: bytes, fields: Dict[str, Any], keys: Tuple[str, ...] = VAULT_META_BOUND_KEYS) -> str:
@@ -351,9 +358,17 @@ def vault_meta_mac(signing_key: bytes, fields: Dict[str, Any], keys: Tuple[str, 
     if "verification_quorum" in keys:
         for name in VAULT_META_BOUND_OPTIONAL:
             value = fields.get(name)
-            if value is not None:
-                text = bytes(value).decode("utf-8", "replace") if isinstance(value, (bytes, bytearray, memoryview)) else str(value)
-                parts.append([name, text])
+            if value is None:
+                continue
+            if not isinstance(value, (bytes, bytearray, memoryview)):
+                parts.append([name, str(value)])
+            elif name in VAULT_META_OPTIONAL_STORED_AS_BLOB:
+                parts.append([name, bytes(value).decode("utf-8", "replace")])
+            else:
+                # A BLOB where the library stores text: bound as a BLOB, so that it never shares a MAC
+                # with the text holding the same bytes. Before, a ``vault_id`` re-stored as a BLOB
+                # kept the MAC valid and was read as another identity.
+                parts.append([name, "blob", bytes(value).hex()])
     return hmac.new(signing_key, _encode(parts), hashlib.sha256).hexdigest()
 
 

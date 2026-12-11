@@ -499,6 +499,11 @@ class TombstoneMixin:
                 # Deleted text stays in index segments and free pages until a scrub; the debt commits
                 # with the delete, so a process killed before its scrub leaves it for the next open.
                 self._owe_scrub(cursor)
+            # The merge records (conflict snapshots, baselines) hold whole entries: a value that leaves
+            # ``entities`` leaves them too, under the same class rule (it owes its own scrub).
+            self._purge_merge_records(
+                cursor, self._digest_matcher(scope, val_hash, can_hash), requester_class=requester, author_id=author_id
+            )
             return plain_exact
 
     def lift_tombstone(

@@ -52,6 +52,50 @@ ARGUS_EVENT_TYPE = "kibisis.spill_purge"
 _INCIDENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _AUTHOR_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}$")
 _WORD_RE = re.compile(r"\w{4,}", re.UNICODE)
+
+
+def validate_incident_id(incident_id: Any) -> str:
+    """Return ``incident_id`` when it is 1 to 64 letters, digits, '.', '_' or '-' starting with a
+    letter or digit; raise ``ValueError`` otherwise. The id is written to the journal in clear and
+    is never redacted, so free text (which could hold the value being removed) is not taken."""
+    if not isinstance(incident_id, str) or not _INCIDENT_RE.fullmatch(incident_id):
+        raise ValueError("incident_id must be 1 to 64 letters, digits, '.', '_' or '-', starting with a letter or digit")
+    return incident_id
+
+
+def refuse_ids_that_hold_a_value(
+    incident_id: str, author_id: str, values: Iterable[str], pattern: Optional[str] = None
+) -> None:
+    """Raise ``ValueError`` when the incident id or the author id would carry a purged value.
+
+    Both ids are written in clear into rows the purge itself adds (the tombstone, the
+    ``journal_redaction`` event, the ``spill_purge`` event) and into the evidence record, and the
+    first two kinds of row are never redacted. An id that contains a value to be purged would
+    therefore put the value back where no later command removes it. ``values`` are the values the
+    purge located: the ones given, the content of the named entries and the strings its pattern
+    found. With ``pattern``, an id the pattern matches is refused as well. The comparison is
+    case-folded. The refusal names which id, never the value or the pattern.
+
+    ``spill_purge`` and the ``spill-purge`` command both pass the pattern."""
+    needle = pattern.casefold() if isinstance(pattern, str) and pattern else None
+    folded_values = [v.casefold() for v in values if isinstance(v, str) and v]
+    for label, option, ident in (
+        ("incident id", "choose another incident id", incident_id),
+        ("author id", "run the purge under another author id", author_id),
+    ):
+        folded = str(ident).casefold()
+        if any(v in folded for v in folded_values):
+            raise ValueError(
+                f"the {label} contains a value this purge is asked to remove, and the {label} is written "
+                f"into the journal and the evidence record; {option}. Nothing was changed"
+            )
+        if needle is not None and needle in folded:
+            raise ValueError(
+                f"the {label} matches the pattern this purge is asked to remove, and the {label} is written "
+                f"into the journal and the evidence record; {option}. Nothing was changed"
+            )
+
+
 _INDEX_TABLE_PREFIXES = ("entities_fts", "entities_search", "entities_terms")
 _MAX_DISTINCTIVE_WORDS = 200
 
@@ -179,6 +223,48 @@ def _fold(text: Any) -> bytes:
     if isinstance(text, (bytes, bytearray, memoryview)):
         return bytes(text).lower()
     return b""
+
+
+#: Top-level metadata fields the vault writes on its own account, beside the reserved ones in
+#: ``vault.RESERVED_METADATA_KEYS`` (which a caller cannot set at all). Their values are plain words
+#: (``admit``, ``direct``, ``verified``), so comparing them would delete every entry when such a word
+#: is purged. A caller who files text under one of these three names is not covered by the delete;
+#: the after-check reads the stored metadata as text and counts that entry as left.
+_VAULT_WRITTEN_FIELDS = frozenset({"admission_disposition", "admission_provenance", "trust_capped_from"})
+
+
+def _vault_written_field(name: Any) -> bool:
+    from .vault import RESERVED_METADATA_KEYS, RESERVED_METADATA_PREFIX
+
+    return isinstance(name, str) and (
+        name in RESERVED_METADATA_KEYS or name in _VAULT_WRITTEN_FIELDS or name.startswith(RESERVED_METADATA_PREFIX)
+    )
+
+
+def _value_leaves(value: Any) -> Iterable[str]:
+    """Every string VALUE inside a JSON-like value, at any depth. Key names are left out: in a journal
+    row they are the vault's own field names (``version``, ``reason``), never text a caller filed."""
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, dict):
+        for item in value.values():
+            yield from _value_leaves(item)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            yield from _value_leaves(item)
+
+
+def _journal_row_holds(row: Any, needle: str) -> bool:
+    """True when ``needle`` (already case-folded) is part of the row's category, its key or a string
+    value of its metadata: the test ``_spill_locate`` applies to entries, as plain text and not as a
+    regular expression."""
+    if needle in str(row["category"] or "").casefold() or needle in str(row["key"] or "").casefold():
+        return True
+    try:
+        meta = json.loads(row["metadata_json"] or "{}")
+    except (TypeError, ValueError):
+        return False
+    return any(needle in leaf.casefold() for leaf in _value_leaves(meta))
 
 
 class SpillPurgeMixin:
@@ -371,7 +457,90 @@ class SpillPurgeMixin:
                         matched = True
                 if not matched and needle in (row["category"] or "").casefold():
                     located[content] = None
+            # The merge records hold whole entries too (conflict snapshots, baselines): a string there
+            # that carries the pattern is a value to purge, as in a stored row.
+            for snap in self._merge_record_snapshots(cursor):
+                if not snap:
+                    continue
+                content = str(snap.get("content") or "")
+                key = str(snap.get("key") or "")
+                matched = False
+                for text in (content, key, *string_leaves(snap.get("metadata") or {})):
+                    if text and needle in text.casefold():
+                        located[text] = None
+                        matched = True
+                if not matched and content and needle in str(snap.get("category") or "").casefold():
+                    located[content] = None
         return [v for v in located if v], not_found
+
+    def spill_entries_not_found(self, entries: Iterable[Tuple[str, str, str]]) -> List[Tuple[str, str, str]]:
+        """The ``(category, key, scope)`` names among ``entries`` under which a spill purge would find
+        no value: no such entry, or one whose content cannot be read. Reads only.
+
+        For a caller that wants to refuse a mistyped name before it asks anything: ``spill_purge``
+        itself counts such a name and carries on with the rest."""
+        missing: List[Tuple[str, str, str]] = []
+        with self._op_lock:
+            cursor = self._conn.cursor()
+            try:
+                for category, key, scope in entries:
+                    name = (str(category), str(key), str(scope))
+                    row = self._fetch_row(cursor, *name)
+                    if row is None or self._readable_content(row) is None:
+                        missing.append(name)
+            finally:
+                cursor.close()
+        return missing
+
+    def _spill_filed_elsewhere(self, cursor: Any, values: Sequence[str]) -> List[Dict[str, Any]]:
+        """Stored rows that hold one of ``values`` where a tombstone does not look: as their category,
+        or as a string (key name or value, at any depth) of their metadata.
+
+        ``_value_copies`` compares the content, the key and the caller's ``agent_metadata``. A library
+        caller's free metadata fields sit at the top level, and a category is free text too, so a
+        value filed there outlived the purge. The comparison is the one ``_value_copies`` makes (exact
+        or canonical digest). Top-level fields the vault writes itself are not compared: no caller can
+        file text there, and their values are plain words (``agent``, ``direct``) that would match
+        every entry. Each row comes back with the digest that matched, as ``exact``.
+        """
+        from ._vault_tombstone import _ROW_COLUMNS, string_leaves
+
+        exact_of: Dict[str, str] = {}
+        canonical_of: Dict[str, str] = {}
+        for value in values:
+            val_hash, can_hash = self._digests(value)
+            exact_of[val_hash] = val_hash
+            if can_hash:
+                canonical_of[can_hash] = val_hash
+        seen: Dict[str, Optional[str]] = {}
+
+        def matched(text: str) -> Optional[str]:
+            if text not in seen:
+                exact, canonical = self._digests(text)
+                seen[text] = exact_of.get(exact) or canonical_of.get(canonical)
+            return seen[text]
+
+        holders: List[Dict[str, Any]] = []
+        cursor.execute(f"SELECT {_ROW_COLUMNS} FROM entities")
+        for row in cursor.fetchall():
+            try:
+                meta = json.loads(row["metadata_json"] or "{}")
+            except (TypeError, ValueError):
+                meta = {}
+            if isinstance(meta, dict):
+                meta = {k: v for k, v in meta.items() if not _vault_written_field(k)}
+            hit: Optional[str] = None
+            for text in [row["category"], *string_leaves(meta)]:
+                if text:
+                    hit = matched(text)
+                    if hit:
+                        break
+            if hit:
+                holders.append({
+                    "id": row["id"], "category": row["category"], "key": row["key"], "scope": row["scope"],
+                    "exact": hit,
+                })
+        return holders
 
     def _spill_content_check(self, values: Sequence[str], pattern: Optional[str]) -> Dict[str, int]:
         """Count what is left of the purged values inside the vault file (reads only).
@@ -426,6 +595,10 @@ class SpillPurgeMixin:
                     folded = _fold(cell)
                     if folded and any(n in folded for n in wanted):
                         out[bucket] += 1
+        if needles and self._keyed:
+            # Merge records are sealed, so the cell scan above cannot read them: they are opened and
+            # compared here. A record that cannot be opened counts, since it cannot be shown clean.
+            out["other_tables"] += self._merge_records_holding(self._text_matcher(needles))
         return out
 
     def spill_purge(
@@ -451,8 +624,18 @@ class SpillPurgeMixin:
         by ``values`` (the text itself) and by ``pattern`` (a case-insensitive substring looked for in
         every entry's content, key, category and metadata). Every copy of each value found is deleted
         in every scope, live or archived, and the value is tombstoned in every scope, so it cannot be
-        written again or imported from a snapshot. The pattern and the values are held in memory only:
-        they are not journaled, not sent to Argus and not in the record.
+        written again or imported from a snapshot. An entry that carries a value as its category or
+        in its metadata is deleted like one that holds it as content (fields the vault writes itself
+        are not compared). The pattern and the values are held in memory only: they are not journaled,
+        not sent to Argus and not in the record.
+
+        With ``redact_journal`` the journal rows that name a deleted entry, carry a purged value's
+        digest, or hold the pattern (as text, in their category, key or a metadata value) are redacted.
+        Rows of the actions in ``JOURNAL_PROTECTED_ACTIONS`` are left as they are, because a later check
+        reads them back: the ``spill_purge`` event counts them as ``journal_protected_rows``, and one
+        that still holds the text keeps ``after_check.passed`` false. A vault that co-signs the
+        redaction records of its older rows needs ``redaction_signing_key`` here; without it the purge
+        is refused with ``ValueError`` before anything is committed.
 
         ``new_passphrase`` rotates the page key afterwards (:meth:`rekey`; SQLCipher vaults only, and
         checked before anything is deleted). ``commit_passphrase_source`` is called once the rekey has
@@ -468,14 +651,14 @@ class SpillPurgeMixin:
         """
         from . import __version__
         from ._dense import purge_texts_in_cache_file
-        from ._vault_audit import _argus_append
+        from ._vault_audit import JOURNAL_PROTECTED_ACTIONS, _argus_append
 
         requester = self._requester_class(origin)
         if requester != "principal":
             raise PermissionError(f"a {origin} request cannot run a spill purge; a person runs it")
-        if not isinstance(incident_id, str) or not _INCIDENT_RE.match(incident_id):
+        if not isinstance(incident_id, str) or not _INCIDENT_RE.fullmatch(incident_id):
             raise ValueError("incident_id must be 1 to 64 characters of letters, digits, '.', '_' or '-'")
-        if not isinstance(author_id, str) or not _AUTHOR_RE.match(author_id):
+        if not isinstance(author_id, str) or not _AUTHOR_RE.fullmatch(author_id):
             raise ValueError("author_id must be 1 to 128 characters of letters, digits, '.', '_', ':', '@' or '-'")
         entries = [(str(c), str(k), str(s)) for c, k, s in entries]
         values = [v for v in values if isinstance(v, str) and v]
@@ -497,13 +680,27 @@ class SpillPurgeMixin:
             if new_passphrase is not None:
                 self._rekey_preflight(new_passphrase)
 
+            # Before the write transaction: an incident id or author id that would carry a value being
+            # purged is refused with nothing written. The values are located once here, read-only, for
+            # that question alone; the transaction below locates them again and asks again.
+            reader = self._conn.cursor()
+            try:
+                refuse_ids_that_hold_a_value(
+                    incident_id, author_id, self._spill_locate(reader, entries, values, pattern)[0], pattern
+                )
+            finally:
+                reader.close()
+
             # Locate and contain: tombstones and deletes commit together, with the scrub debt.
             deleted_ids: Set[int] = set()
+            protected_rows = 0
             names: Set[Tuple[str, str, str]] = set()
             scopes: Set[str] = set()
             digests: List[str] = []
             with self._write_tx() as cursor:
                 located, not_found = self._spill_locate(cursor, entries, values, pattern)
+                # Asked again under the write lock, before the first write: a refusal here rolls back.
+                refuse_ids_that_hold_a_value(incident_id, author_id, located, pattern)
                 for number, value in enumerate(located, 1):
                     val_hash, can_hash = self._digests(value)
                     for copy in self._value_copies(cursor, "*", val_hash, can_hash):
@@ -516,8 +713,34 @@ class SpillPurgeMixin:
                     )
                     digests.append(val_hash)
 
+                # A tombstone removes the copies it compares (content, key, agent metadata). A value
+                # filed as a category or in other metadata is removed here, and its journal rows are
+                # then redacted by name with the rest.
+                for holder in self._spill_filed_elsewhere(cursor, located):
+                    cursor.execute("DELETE FROM entities WHERE id = ?", (holder["id"],))
+                    if not cursor.rowcount:
+                        continue
+                    deleted_ids.add(holder["id"])
+                    scopes.add(holder["scope"])
+                    names.add((holder["scope"], holder["category"], holder["key"]))
+                    self._record_audit_event(
+                        cursor=cursor, action="purge", category=holder["category"], key=holder["key"],
+                        scope=holder["scope"], value_sha256=holder["exact"], author_id=author_id,
+                        metadata={"reason": "copy of tombstoned value", "tombstone": f"{SPILL_CATEGORY}:{incident_id}"},
+                    )
+                    self._owe_scrub(cursor)
+
+                # Each tombstone above removed its value from the merge records by digest. This pass
+                # removes what a digest cannot match (the value inside a longer string, or in a field
+                # the write gate does not compare) and drops records that cannot be opened.
+                sweep = [n for n in {_fold(v) for v in located} | ({_fold(pattern)} if pattern else set()) if n]
+                if sweep:
+                    self._purge_merge_records(
+                        cursor, self._text_matcher(sweep), author_id=author_id, drop_unreadable=True
+                    )
+
                 if redact_journal and (names or digests or pattern is not None):
-                    compiled = re.compile(pattern) if pattern is not None else None
+                    needle = pattern.casefold() if pattern is not None else None
                     digest_set = set(digests)
                     seqs_to_redact: List[int] = []
                     for jr in cursor.execute(
@@ -526,19 +749,18 @@ class SpillPurgeMixin:
                     ).fetchall():
                         if jr["action"] == "tombstone" and jr["category"] == SPILL_CATEGORY:
                             continue
-                        if (
+                        if not (
                             (jr["scope"], jr["category"], jr["key"]) in names
                             or jr["value_sha256"] in digest_set
-                            or (
-                                compiled is not None
-                                and (
-                                    compiled.search(jr["category"] or "")
-                                    or compiled.search(jr["key"] or "")
-                                    or compiled.search(jr["metadata_json"] or "")
-                                )
-                            )
+                            or (needle is not None and _journal_row_holds(jr, needle))
                         ):
-                            seqs_to_redact.append(int(jr["sequence"]))
+                            continue
+                        if jr["action"] in JOURNAL_PROTECTED_ACTIONS:
+                            # Another check reads this event back (an ordinary tombstone, an earlier
+                            # redaction, a merge): it stays, and the count says so.
+                            protected_rows += 1
+                            continue
+                        seqs_to_redact.append(int(jr["sequence"]))
                     if seqs_to_redact:
                         self._redact_journal_rows_in_tx(
                             cursor,
@@ -588,6 +810,9 @@ class SpillPurgeMixin:
                         "record_id": record_id, "values": len(located), "entries_deleted": len(deleted_ids),
                         "rekeyed": bool(rekey["performed"]),
                         "content_matches_left": int(sum(check[k] for k in ("entries", "index", "journal", "other_tables"))),
+                        # Journal rows the purge selected and left clear because a later check reads
+                        # them back. One that holds the text itself is also in ``content_matches_left``.
+                        "journal_protected_rows": int(protected_rows),
                     },
                 )
             self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
