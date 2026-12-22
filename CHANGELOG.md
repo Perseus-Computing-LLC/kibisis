@@ -18,8 +18,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   at their last merge; entries changed on both sides become conflict records, listed and resolved with
   `python -m kibisis conflicts`.
 - **Operator screen.** `python -m kibisis tui` (curses): review queue, merge conflicts, journal and health.
+- `LINEAGE_UNKNOWN`: put it in an entry's `derived_from` when its lineage could not be recorded. Under a
+  lineage bound that entry, and everything derived from it, is denied whatever roots the caller authorizes.
+- `get()` and `list_entities()` take `tenant_id`, `principal_id` and `authorized_lineage_roots` and apply them
+  as `search()` does: an entry outside them is not returned and not opened (`get()` returns `None`). With none
+  of them given, both read as before.
 
 ### Changed
+- **The lineage check holds an entry's whole recorded ancestry to `authorized_lineage_roots`**, not only the
+  refs in its own `derived_from`: a ref `category:key` is followed to that entry in the same scope (archived
+  and revoked entries included) and its own `derived_from` is checked in turn. An entry derived from a summary
+  of a source the caller is not authorized for is now denied; before, only the summary was. The ancestry is
+  read from unsealed metadata when the bounded read runs, so a parent rewritten later moves the bound, and
+  nothing is opened to read it. Found by running the reclassified-source fixture (R1 to R8) of
+  [amu-mem0](https://github.com/sangaraju1988/amu-mem0) against Kibisis (case R3), kibisis #67.
 - Formats 1 to 3 journals keep verifying and are not rewritten. A vault opened read-only that an older
   release wrote is read as it is: the columns and tables it lacks read as empty and the file's bytes do not
   change.
@@ -45,6 +57,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `tui` ends with exit 130 on Ctrl-C and puts the terminal back.
 
 ### Fixed
+- A `derived_from` given as one string in `metadata` was checked character by character; it is one ref. A
+  `derived_from` of any other shape than a string or a list of strings counts as `LINEAGE_UNKNOWN`.
 - The defects found by the audit of the three features above before any release carried them (conflict
   records not checked against the journal, confidentiality labels lost in a merge, a co-signing pin that an
   older meta MAC did not cover, adoption of a keyless vault that held redacted rows or merge records, an
