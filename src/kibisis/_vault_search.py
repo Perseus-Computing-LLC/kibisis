@@ -225,6 +225,12 @@ def _fts_query(terms: Sequence[str], match: str, word_forms: bool = False) -> st
     return (" OR " if match == "any" else " AND ").join(clauses)
 
 
+#: A ``derived_from`` ref meaning "this entry's lineage could not be recorded". Under a lineage bound an
+#: entry whose ancestry holds it is denied, and so is everything derived from it, whatever roots the
+#: caller authorizes. It has no ``:``, so it never resolves to an entry.
+LINEAGE_UNKNOWN = "~lineage-unknown"
+
+
 def _bounded(
     tenant_id: Optional[str], principal_id: Optional[str], authorized_lineage_roots: Optional[List[str]]
 ) -> bool:
@@ -232,11 +238,72 @@ def _bounded(
     return bool(tenant_id or principal_id or authorized_lineage_roots is not None)
 
 
+def _derived_refs(meta: Dict[str, Any]) -> List[str]:
+    """The ``derived_from`` refs in an entry's metadata. A single string is one ref (not its characters);
+    a value of any other shape cannot be read as lineage, so it counts as :data:`LINEAGE_UNKNOWN`."""
+    value = meta.get("derived_from")
+    if value is None:
+        return []
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, (list, tuple)) and all(isinstance(v, str) for v in value):
+        return list(value)
+    return [LINEAGE_UNKNOWN]
+
+
+class _LineageResolver:
+    """Reads the ancestry of entries for one bounded read, from the unsealed ``metadata_json`` column: a
+    ref ``category:key`` resolves to the entry of that name in the same scope (archived or revoked
+    included, since what an entry was derived from does not change when its source is retired), and its
+    own ``derived_from`` refs are followed in turn. A ref that names no entry is a leaf. Cycles terminate."""
+
+    def __init__(self, conn: Any) -> None:
+        self._cursor = conn.cursor()
+        self._parents: Dict[Tuple[str, str], List[str]] = {}
+
+    def _parents_of(self, scope: str, ref: str) -> List[str]:
+        memo_key = (scope, ref)
+        if memo_key not in self._parents:
+            parents: List[str] = []
+            if ":" in ref:
+                category, key = ref.split(":", 1)
+                row = self._cursor.execute(
+                    "SELECT metadata_json FROM entities WHERE category = ? AND key = ? AND scope = ?",
+                    (category, key, scope),
+                ).fetchone()
+                if row is not None and row["metadata_json"]:
+                    try:
+                        parents = _derived_refs(json.loads(row["metadata_json"]) or {})
+                    except (TypeError, ValueError):
+                        parents = [LINEAGE_UNKNOWN]
+            self._parents[memo_key] = parents
+        return self._parents[memo_key]
+
+    def ancestry(self, scope: str, direct: Sequence[str]) -> set:
+        seen: set = set()
+        queue = list(direct)
+        while queue:
+            ref = queue.pop()
+            if ref in seen:
+                continue
+            seen.add(ref)
+            queue.extend(self._parents_of(scope, ref))
+        return seen
+
+
 def _within_bounds(
-    r: Any, tenant_id: Optional[str], principal_id: Optional[str], authorized_lineage_roots: Optional[List[str]]
+    r: Any,
+    tenant_id: Optional[str],
+    principal_id: Optional[str],
+    authorized_lineage_roots: Optional[List[str]],
+    lineage: Optional[_LineageResolver] = None,
 ) -> bool:
     """Hard post-retrieval governance gating (MemLeak arXiv:2610.04195 & Lineage AMU arXiv:2610.07258), on a
-    stored row's metadata, which is not sealed: entries outside these bounds are never opened."""
+    stored row's metadata, which is not sealed: entries outside these bounds are never opened.
+
+    The lineage check holds every ancestor ``lineage`` resolves (not only the direct ``derived_from``
+    refs) to ``authorized_lineage_roots``, and denies an entry whose ancestry holds
+    :data:`LINEAGE_UNKNOWN` whatever the caller authorizes. Without ``lineage`` it checks direct refs only."""
     meta = json.loads(r["metadata_json"]) if r["metadata_json"] else {}
     meta = meta or {}
     # 1. Hard tenant boundary check
@@ -245,10 +312,16 @@ def _within_bounds(
     # 2. Hard principal/user boundary check if specified
     if principal_id and meta.get("principal_id") and meta.get("principal_id") != principal_id:
         return False
-    # 3. Derivation-gated lineage check (AMU)
+    # 3. Derivation-gated lineage check (AMU), over the entry's whole recorded ancestry
     if authorized_lineage_roots is not None:
-        if any(root not in authorized_lineage_roots for root in meta.get("derived_from", [])):
-            return False
+        direct = _derived_refs(meta)
+        if direct:
+            refs = lineage.ancestry(r["scope"], direct) if lineage is not None else set(direct)
+            if LINEAGE_UNKNOWN in refs:
+                return False
+            allowed = set(authorized_lineage_roots)
+            if any(ref not in allowed for ref in refs):
+                return False
     return True
 
 
@@ -324,6 +397,8 @@ class SearchRecallMixin:
                 match, _ENTITY_COLUMNS, snippets=True, word_forms=word_forms,
             )
 
+            lineage = _LineageResolver(self._conn) if authorized_lineage_roots is not None else None
+
             def _collect(candidate_rows: Sequence[Tuple[Any, float, Optional[str]]]) -> List[SearchResult]:
                 out: List[SearchResult] = []
                 patterns = (
@@ -332,7 +407,7 @@ class SearchRecallMixin:
                     else None
                 )
                 for r, score, snip in candidate_rows:
-                    if bounded and not _within_bounds(r, tenant_id, principal_id, authorized_lineage_roots):
+                    if bounded and not _within_bounds(r, tenant_id, principal_id, authorized_lineage_roots, lineage):
                         continue  # outside the caller's tenant, principal or lineage: never opened
                     content = self._readable_content(r)
                     if content is None:
@@ -436,7 +511,10 @@ class SearchRecallMixin:
             )
             if _bounded(tenant_id, principal_id, authorized_lineage_roots):
                 # Outside the caller's tenant, principal or lineage: not a match, and never opened.
-                ranked = [x for x in ranked if _within_bounds(x[0], tenant_id, principal_id, authorized_lineage_roots)]
+                lineage = _LineageResolver(self._conn) if authorized_lineage_roots is not None else None
+                ranked = [
+                    x for x in ranked if _within_bounds(x[0], tenant_id, principal_id, authorized_lineage_roots, lineage)
+                ]
             rows = [x[0] for x in ranked]
             scores = [float(x[1]) for x in ranked]
             n = len(rows)
@@ -801,8 +879,9 @@ class SearchRecallMixin:
                 match, _HIT_COLUMNS, snippets=False, word_forms=word_forms,
             )
             hits: List[SearchHit] = []
+            lineage = _LineageResolver(self._conn) if authorized_lineage_roots is not None else None
             for r, score, _ in rows:
-                if bounded and not _within_bounds(r, tenant_id, principal_id, authorized_lineage_roots):
+                if bounded and not _within_bounds(r, tenant_id, principal_id, authorized_lineage_roots, lineage):
                     continue
                 hits.append(SearchHit(id=r["id"], category=r["category"], key=r["key"], scope=r["scope"], rank_score=float(score)))
                 if len(hits) >= limit:

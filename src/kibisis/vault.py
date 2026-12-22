@@ -101,6 +101,8 @@ from ._vault_search import (  # noqa: F401  (re-exported)
     _term_forms,
     _term_whole_words,
     _within_bounds,
+    _LineageResolver,
+    LINEAGE_UNKNOWN,
 )
 from ._vault_snapshot import SnapshotMixin
 from ._vault_tombstone import TombstoneMixin
@@ -3033,7 +3035,15 @@ class SQLiteMemoryVault(
         category: str,
         key: str,
         scope: str = "default",
+        tenant_id: Optional[str] = None,
+        principal_id: Optional[str] = None,
+        authorized_lineage_roots: Optional[List[str]] = None,
     ) -> Optional[MemoryEntity]:
+        """The entry at ``category:key`` in ``scope``, or ``None``.
+
+        ``tenant_id``, ``principal_id`` and ``authorized_lineage_roots`` hold the read to the bounds
+        :meth:`search` applies: an entry outside them is ``None``, as a missing one is, and is never opened.
+        """
         with self._op_lock:
             cursor = self._conn.cursor()
             cursor.execute(
@@ -3049,6 +3059,10 @@ class SQLiteMemoryVault(
             row = cursor.fetchone()
             if row is None:
                 return None
+            if _bounded(tenant_id, principal_id, authorized_lineage_roots):
+                lineage = _LineageResolver(self._conn) if authorized_lineage_roots is not None else None
+                if not _within_bounds(row, tenant_id, principal_id, authorized_lineage_roots, lineage):
+                    return None
 
             content = self._open_entry(row)  # raises EntryIntegrityError for a tampered or unsigned entry
             return self._entity(row, content)
@@ -3142,7 +3156,13 @@ class SQLiteMemoryVault(
         as_of_valid_time: Optional[float] = None,
         include_unverified: bool = False,
         active_only: bool = False,
+        tenant_id: Optional[str] = None,
+        principal_id: Optional[str] = None,
+        authorized_lineage_roots: Optional[List[str]] = None,
     ) -> List[MemoryEntity]:
+        """Entries matching the filters, by category and key. ``tenant_id``, ``principal_id`` and
+        ``authorized_lineage_roots`` leave out, unopened, the entries :meth:`search` would leave out."""
+        bounded = _bounded(tenant_id, principal_id, authorized_lineage_roots)
         with self._op_lock:
             cursor = self._conn.cursor()
             query_sql = (
@@ -3178,7 +3198,10 @@ class SQLiteMemoryVault(
             cursor.execute(query_sql, params)
 
             items = []
+            lineage = _LineageResolver(self._conn) if authorized_lineage_roots is not None else None
             for r in cursor.fetchall():
+                if bounded and not _within_bounds(r, tenant_id, principal_id, authorized_lineage_roots, lineage):
+                    continue  # outside the caller's tenant, principal or lineage: never opened
                 content = self._readable_content(r)
                 if content is None:
                     continue  # failed its integrity check: tampered, damaged, or moved from another entry

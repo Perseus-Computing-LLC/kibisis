@@ -148,8 +148,12 @@ class MemoryVault(Protocol):
         category: str,
         key: str,
         scope: str = "default",
+        tenant_id: Optional[str] = None,
+        principal_id: Optional[str] = None,
+        authorized_lineage_roots: Optional[List[str]] = None,
     ) -> Optional[MemoryEntity]:
-        """Fetch a memory entity by category, key, and scope."""
+        """Fetch a memory entity by category, key, and scope; ``None`` when it lies outside the given tenant,
+        principal or lineage bounds."""
         ...
 
     def search(
@@ -193,8 +197,13 @@ class MemoryVault(Protocol):
         epistemic_state: Optional[str] = None,
         as_of_valid_time: Optional[float] = None,
         include_unverified: bool = False,
+        active_only: bool = False,
+        tenant_id: Optional[str] = None,
+        principal_id: Optional[str] = None,
+        authorized_lineage_roots: Optional[List[str]] = None,
     ) -> List[MemoryEntity]:
-        """List entities matching optional category, archive, epistemic, and scope filters."""
+        """List entities matching optional category, archive, epistemic, scope, tenant, principal and lineage
+        filters."""
         ...
 
     def tombstone(
