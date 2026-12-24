@@ -10,3 +10,6 @@ build/
 .venv/
 env/
 bindings/python/target/
+# The release workflow writes the extension sdist and wheels here. It has to be ignored: maturin 1.17
+# packs untracked files that are not ignored, so it packed the archive it was writing.
+/native-dist/
