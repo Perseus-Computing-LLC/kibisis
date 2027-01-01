@@ -1,6 +1,19 @@
 """kibisis: Local-first encrypted cognitive memory vault with atomic concurrency leases."""
 
-from .models import AuditEvent, EncryptedEnvelope, EpistemicState, Lease, MemoryEntity, RecallResult, SearchHit, SearchResult, WithheldEntry
+from .models import (
+    AuditEvent,
+    ConsolidationAction,
+    ConsolidationProposal,
+    EncryptedEnvelope,
+    EntityEdge,
+    EpistemicState,
+    Lease,
+    MemoryEntity,
+    RecallResult,
+    SearchHit,
+    SearchResult,
+    WithheldEntry,
+)
 from .protocols import (
     CryptoEnvelopeProvider,
     EncryptionRequiredError,
@@ -30,6 +43,9 @@ from .mcp_server import KibisisMCPServer
 __version__ = "0.1.0a24"
 
 __all__ = [
+    "ConsolidationAction",
+    "ConsolidationProposal",
+    "EntityEdge",
     "AuditEvent",
     "EncryptedEnvelope",
     "EpistemicState",

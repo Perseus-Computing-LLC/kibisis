@@ -738,6 +738,8 @@ class SpillPurgeMixin:
                     self._purge_merge_records(
                         cursor, self._text_matcher(sweep), author_id=author_id, drop_unreadable=True
                     )
+                if names or sweep:
+                    self._purge_graph_records(cursor, names, sweep)
 
                 if redact_journal and (names or digests or pattern is not None):
                     needle = pattern.casefold() if pattern is not None else None
@@ -901,3 +903,63 @@ class SpillPurgeMixin:
         if not self._keyed or not isinstance(mac, dict) or not isinstance(mac.get("value"), str):
             return False
         return hmac.compare_digest(mac["value"], self._evidence_mac(record))
+
+    def _purge_graph_records(
+        self,
+        cursor: Any,
+        names: Set[Tuple[str, str, str]],
+        sweep: Sequence[str],
+    ) -> None:
+        """Remove edges and inverted anchors tied to purged entries or holding purged text."""
+        def _holds(text: Optional[str]) -> bool:
+            if not text or not sweep:
+                return False
+            folded = _fold(text)
+            return any(needle in folded for needle in sweep)
+
+        tables = {
+            str(r[0]) for r in cursor.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()
+        }
+        if "entity_edges" in tables:
+            edge_ids: List[int] = []
+            for row in cursor.execute(
+                "SELECT id, scope, source_category, source_key, target_category, target_key, metadata_json "
+                "FROM entity_edges"
+            ).fetchall():
+                src_ref = (row["scope"], row["source_category"], row["source_key"])
+                tgt_ref = (row["scope"], row["target_category"], row["target_key"])
+                matched = src_ref in names or tgt_ref in names
+                if not matched and sweep:
+                    matched = any(
+                        _holds(text)
+                        for text in (
+                            row["source_category"],
+                            row["source_key"],
+                            row["target_category"],
+                            row["target_key"],
+                            row["metadata_json"] or "",
+                        )
+                    )
+                if matched:
+                    edge_ids.append(int(row["id"]))
+            for start in range(0, len(edge_ids), 500):
+                chunk = edge_ids[start:start + 500]
+                marks = ",".join("?" for _ in chunk)
+                cursor.execute(f"DELETE FROM entity_edges WHERE id IN ({marks})", chunk)
+
+        if "entity_anchors" in tables:
+            for scope, category, key in names:
+                cursor.execute(
+                    "DELETE FROM entity_anchors WHERE scope = ? AND category = ? AND key = ?",
+                    (scope, category, key),
+                )
+            if sweep:
+                anchor_rows: List[Tuple[str, str, str, str]] = []
+                for row in cursor.execute("SELECT anchor, scope, category, key FROM entity_anchors").fetchall():
+                    if any(_holds(text) for text in (row["anchor"], row["category"], row["key"])):
+                        anchor_rows.append((row["anchor"], row["scope"], row["category"], row["key"]))
+                for anchor, scope, category, key in anchor_rows:
+                    cursor.execute(
+                        "DELETE FROM entity_anchors WHERE anchor = ? AND scope = ? AND category = ? AND key = ?",
+                        (anchor, scope, category, key),
+                    )
