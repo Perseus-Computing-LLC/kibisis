@@ -20,47 +20,61 @@ def personalized_pagerank(
     tol: float = 1e-4,
 ) -> Dict[str, float]:
     """Compute sparse Personalized PageRank over an adjacency graph.
-    
+
     Args:
-        adj: Adjacency map where adj[source][target] = weight (must be > 0).
+        adj: Adjacency map where adj[source][target] = weight (must be > 0 and finite).
         seed_weights: Non-negative preference vector over seed nodes.
-        alpha: Teleport damping factor (share of walk following edges vs teleporting).
-        max_iter: Maximum power iterations.
-        tol: L1 convergence tolerance.
-        
+        alpha: Teleport damping factor in [0.0, 1.0) (share of walk following edges vs teleporting).
+        max_iter: Maximum power iterations (>= 1).
+        tol: L1 convergence tolerance (> 0).
+
     Returns:
         Mapping of node identifier to stationary probability score.
     """
+    if not (math.isfinite(alpha) and 0.0 <= alpha < 1.0):
+        raise ValueError(f"alpha must be finite and in [0.0, 1.0), got {alpha!r}")
+    if max_iter < 1:
+        raise ValueError(f"max_iter must be >= 1, got {max_iter!r}")
+    if not (math.isfinite(tol) and tol > 0.0):
+        raise ValueError(f"tol must be finite and > 0, got {tol!r}")
     if not seed_weights:
         return {}
 
-    # Normalize seed preference vector
-    total_seed_weight = sum(seed_weights.values())
+    # Normalize seed preference vector (ignore non-positive or non-finite entries)
+    clean_seeds = {
+        node: float(weight)
+        for node, weight in seed_weights.items()
+        if math.isfinite(weight) and weight > 0.0
+    }
+    total_seed_weight = sum(clean_seeds.values())
     if total_seed_weight <= 0.0:
         return {}
-    
+
     teleport: Dict[str, float] = {
         node: weight / total_seed_weight
-        for node, weight in seed_weights.items()
-        if weight > 0.0
+        for node, weight in clean_seeds.items()
     }
 
     # Collect all reachable nodes and out-degrees
     all_nodes: Set[str] = set(teleport.keys())
     out_sums: Dict[str, float] = {}
-    
-    # Inverted adjacency for push/pull: in_edges[target] = [(source, weight), ...]
+
+    # Inverted adjacency for pull updates: in_edges[target] = [(source, weight), ...]
     in_edges: Dict[str, List[Tuple[str, float]]] = {}
 
     for src, neighbors in adj.items():
         all_nodes.add(src)
-        s = sum(neighbors.values())
-        if s > 0:
+        pos_edges = [
+            (tgt, float(w))
+            for tgt, w in neighbors.items()
+            if isinstance(w, (int, float)) and not isinstance(w, bool) and math.isfinite(w) and w > 0.0
+        ]
+        s = sum(w for _, w in pos_edges)
+        if s > 0.0:
             out_sums[src] = s
-            for tgt, w in neighbors.items():
-                if w > 0:
-                    all_nodes.add(tgt)
-                    in_edges.setdefault(tgt, []).append((src, w))
+            for tgt, w in pos_edges:
+                all_nodes.add(tgt)
+                in_edges.setdefault(tgt, []).append((src, w))
 
     if not all_nodes:
         return {}

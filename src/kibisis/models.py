@@ -280,6 +280,7 @@ class ConsolidationAction(str, Enum):
 class ConsolidationProposal(BaseModel):
     """A proposed non-destructive consolidation action generated during a Think/Dream cycle."""
     action: ConsolidationAction
+    scope: str = Field(default="default", description="Partition scope for this proposal.")
     target_category: str = Field(default="general", description="Target category.")
     target_key: str = Field(description="Key of target or new entity.")
     source_keys: List[str] = Field(default_factory=list, description="Source entities underpinning this proposal.")
@@ -290,4 +291,3 @@ class ConsolidationProposal(BaseModel):
     epistemic_state: EpistemicState = Field(default=EpistemicState.CANDIDATE, description="Proposed epistemic state.")
     origin: str = Field(default="model", description="Proposal generator origin.")
     created_at: float = Field(default_factory=time.time, description="Proposal creation timestamp.")
-

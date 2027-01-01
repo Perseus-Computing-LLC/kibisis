@@ -54,7 +54,7 @@ _TAG_RE = re.compile(r"(?:#|tag:|category:)([a-zA-Z0-9_-]{2,})")
 
 def extract_anchors(text: str) -> Set[str]:
     """Extract normalized topical anchors and entities from text.
-    
+
     Zero-token algorithmic extractor that isolates technical terms, acronyms,
     identifiers, proper phrases, and salient topical keywords.
     """

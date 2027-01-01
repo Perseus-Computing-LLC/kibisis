@@ -103,6 +103,24 @@ class TombstoneMixin:
         )
         return cursor.fetchone()
 
+    @staticmethod
+    def _delete_entity_graph_rows(cursor: Any, scope: str, category: str, key: str) -> None:
+        """Delete graph edges and inverted anchors belonging to a physically deleted entity."""
+        tables = {
+            str(r[0]) for r in cursor.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()
+        }
+        if "entity_edges" in tables:
+            cursor.execute(
+                "DELETE FROM entity_edges WHERE scope = ? AND "
+                "((source_category = ? AND source_key = ?) OR (target_category = ? AND target_key = ?))",
+                (scope, category, key, category, key),
+            )
+        if "entity_anchors" in tables:
+            cursor.execute(
+                "DELETE FROM entity_anchors WHERE scope = ? AND category = ? AND key = ?",
+                (scope, category, key),
+            )
+
     def _refuse_if_protected(self, row: Any, requester: str, origin: Optional[str], verb: str) -> None:
         from .vault import ReviewedEntryError  # vault.py imports this module
 
@@ -174,6 +192,7 @@ class TombstoneMixin:
             cursor.execute("DELETE FROM entities WHERE id = ?", (row["id"],))
             purged = cursor.rowcount > 0
             if purged:
+                self._delete_entity_graph_rows(cursor, scope, category, key)
                 self._record_audit_event(
                     cursor=cursor,
                     action="purge",
@@ -308,6 +327,7 @@ class TombstoneMixin:
             cursor.execute("DELETE FROM entities WHERE id = ?", (row["id"],))
             if not cursor.rowcount:
                 continue  # the tombstoned entry itself, already deleted by the caller
+            self._delete_entity_graph_rows(cursor, row["scope"], row["category"], row["key"])
             self._record_audit_event(
                 cursor=cursor,
                 action="purge",
@@ -474,6 +494,7 @@ class TombstoneMixin:
             # Physical purge of the entity when it holds the value (the FTS index follows through triggers).
             if target is not None and target_matches:
                 cursor.execute("DELETE FROM entities WHERE id = ?", (target["id"],))
+                self._delete_entity_graph_rows(cursor, target["scope"], target["category"], target["key"])
 
             # Record hash-chained mutation audit event. A request that found a row of its own class or
             # above is journaled as ``tombstone_reaffirmed`` (the row is unchanged), so the open-time
