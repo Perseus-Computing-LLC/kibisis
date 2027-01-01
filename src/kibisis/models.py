@@ -251,3 +251,43 @@ class RecallResult(BaseModel):
     results: List[SearchResult] = Field(default_factory=list)
     withheld: List[WithheldEntry] = Field(default_factory=list)
     receipt: Dict[str, Any] = Field(default_factory=dict)
+
+
+class EntityEdge(BaseModel):
+    """A directed, bitemporal relationship between two memory entities in the topological graph."""
+    source_category: str = Field(description="Category of the origin entity.")
+    source_key: str = Field(description="Key of the origin entity.")
+    target_category: str = Field(description="Category of the destination entity.")
+    target_key: str = Field(description="Key of the destination entity.")
+    relation: str = Field(default="related_to", description="Relationship type (e.g. co_occurs_with, derives_from, supersedes).")
+    weight: float = Field(default=1.0, ge=0.0, description="Association strength or edge weight.")
+    valid_from: Optional[float] = Field(default=None, description="Real-world valid time start (epoch timestamp).")
+    valid_until: Optional[float] = Field(default=None, description="Real-world valid time expiration (epoch timestamp).")
+    scope: str = Field(default="default", description="Partition scope.")
+    origin: str = Field(default="algorithm", description="Edge source: algorithm, model, user.")
+    metadata: Dict[str, Any] = Field(default_factory=dict, description="Edge context metadata.")
+    created_at: float = Field(default_factory=time.time, description="Creation timestamp.")
+
+
+class ConsolidationAction(str, Enum):
+    """Discrete action type proposed during an offline Think/Dream consolidation cycle."""
+    SUPERSEDE = "supersede"      # Fact clash / temporal update invalidating prior fact
+    SYNTHESIZE = "synthesize"    # High-level conceptual derivation from entity cluster
+    LINK = "link"                # Topologic association between related entities
+    RETIRE = "retire"            # Expired transient fact
+
+
+class ConsolidationProposal(BaseModel):
+    """A proposed non-destructive consolidation action generated during a Think/Dream cycle."""
+    action: ConsolidationAction
+    target_category: str = Field(default="general", description="Target category.")
+    target_key: str = Field(description="Key of target or new entity.")
+    source_keys: List[str] = Field(default_factory=list, description="Source entities underpinning this proposal.")
+    proposed_content: Optional[str] = Field(default=None, description="Synthesized content for new entity.")
+    proposed_relation: Optional[str] = Field(default=None, description="Relation type if action is LINK.")
+    rationale: str = Field(description="Explanation of why this action is proposed.")
+    confidence: float = Field(default=1.0, ge=0.0, le=1.0, description="Confidence score.")
+    epistemic_state: EpistemicState = Field(default=EpistemicState.CANDIDATE, description="Proposed epistemic state.")
+    origin: str = Field(default="model", description="Proposal generator origin.")
+    created_at: float = Field(default_factory=time.time, description="Proposal creation timestamp.")
+

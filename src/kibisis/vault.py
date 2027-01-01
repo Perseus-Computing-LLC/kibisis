@@ -37,6 +37,7 @@ from .keys import MIN_PASSPHRASE_LENGTH, resolve_passphrase
 from .models import (  # noqa: F401  (the search models are re-exported)
     AuditEvent,
     EncryptedEnvelope,
+    EntityEdge,
     EpistemicState,
     MemoryEntity,
     RecallResult,
@@ -44,6 +45,7 @@ from .models import (  # noqa: F401  (the search models are re-exported)
     SearchResult,
     WithheldEntry,
 )
+from ._anchors import compute_anchor_overlap, extract_anchors
 from .protocols import CryptoEnvelopeProvider, EncryptionRequiredError, LeaseConflictError, LeaseCoordinator, MemoryVault
 from ._vault_audit import (  # noqa: F401  (re-exported: every name stays importable from kibisis.vault)
     DEFAULT_ARGUS_LEDGER_PATH,
@@ -1783,6 +1785,45 @@ class SQLiteMemoryVault(
                 """
             )
 
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS entity_edges (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    source_category TEXT NOT NULL,
+                    source_key TEXT NOT NULL,
+                    target_category TEXT NOT NULL,
+                    target_key TEXT NOT NULL,
+                    relation TEXT NOT NULL,
+                    weight REAL NOT NULL DEFAULT 1.0,
+                    valid_from REAL DEFAULT NULL,
+                    valid_until REAL DEFAULT NULL,
+                    scope TEXT NOT NULL DEFAULT 'default',
+                    origin TEXT NOT NULL DEFAULT 'algorithm',
+                    metadata_json TEXT NOT NULL DEFAULT '{}',
+                    created_at REAL NOT NULL,
+                    UNIQUE(source_category, source_key, target_category, target_key, relation, scope)
+                )
+                """
+            )
+            self._conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_edges_source
+                ON entity_edges (source_category, source_key, scope)
+                """
+            )
+            self._conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_edges_target
+                ON entity_edges (target_category, target_key, scope)
+                """
+            )
+            self._conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_edges_validity
+                ON entity_edges (valid_from, valid_until)
+                """
+            )
+
     def _has_meta_key(self, key: str) -> bool:
         try:
             return self._meta(key) is not None
@@ -2547,7 +2588,17 @@ class SQLiteMemoryVault(
             cursor.execute(f"SELECT {_ENTITY_COLUMNS} FROM entities e WHERE e.id = ?", (entity_id,))
             written = cursor.fetchone()
 
-        return self._entity(written, content)
+        ret_ent = self._entity(written, content)
+        self._auto_link_entity_edges(
+            category=category,
+            key=key,
+            content=content,
+            scope=scope,
+            supersedes_key=supersedes_key,
+            supersedes_category=supersedes_category,
+            metadata=metadata,
+        )
+        return ret_ent
 
     def put(
         self,
@@ -3301,6 +3352,326 @@ class SQLiteMemoryVault(
             entity.content,
             entity.tenant_sig,
         )
+
+    def _auto_link_entity_edges(
+        self,
+        category: str,
+        key: str,
+        content: str,
+        scope: str,
+        supersedes_key: Optional[str] = None,
+        supersedes_category: Optional[str] = None,
+        metadata: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        """Extract anchors and link entity in the topological memory graph."""
+        try:
+            now = time.time()
+            anchors = extract_anchors(content)
+
+            # Explicit supersedes edge
+            if supersedes_key:
+                s_cat = supersedes_category or category
+                self.add_edge(
+                    source_category=category,
+                    source_key=key,
+                    target_category=s_cat,
+                    target_key=supersedes_key,
+                    relation="supersedes",
+                    weight=1.0,
+                    valid_from=now,
+                    scope=scope,
+                    origin="algorithm",
+                )
+
+            # Explicit derivation sources
+            meta = metadata or {}
+            derivations = meta.get("derivation_sources", [])
+            for src in derivations:
+                if ":" in src:
+                    d_cat, d_key = src.split(":", 1)
+                else:
+                    d_cat, d_key = category, src
+                self.add_edge(
+                    source_category=category,
+                    source_key=key,
+                    target_category=d_cat,
+                    target_key=d_key,
+                    relation="derives_from",
+                    weight=1.0,
+                    valid_from=now,
+                    scope=scope,
+                    origin="algorithm",
+                )
+
+            # Algorithmic co-occurrence / anchor overlap
+            if anchors:
+                other_entities = self.list_entities(scope=scope, active_only=True, include_unverified=True)
+                for other in other_entities:
+                    if other.category == category and other.key == key:
+                        continue
+                    r_anchors = extract_anchors(other.content)
+                    common = anchors.intersection(r_anchors)
+                    overlap = compute_anchor_overlap(anchors, r_anchors)
+                    if overlap >= 0.12 or len(common) >= 2:
+                        self.add_edge(
+                            source_category=category,
+                            source_key=key,
+                            target_category=other.category,
+                            target_key=other.key,
+                            relation="shares_anchor",
+                            weight=max(overlap, 0.2 * len(common)),
+                            valid_from=now,
+                            scope=scope,
+                            origin="algorithm",
+                        )
+        except Exception as e:
+            logger = logging.getLogger("kibisis.vault")
+            logger.debug("Auto-link edge generation skipped: %s", e)
+
+    def add_edge(
+        self,
+        source_category: str,
+        source_key: str,
+        target_category: str,
+        target_key: str,
+        relation: str,
+        weight: float = 1.0,
+        valid_from: Optional[float] = None,
+        valid_until: Optional[float] = None,
+        scope: str = "default",
+        origin: str = "algorithm",
+        metadata: Optional[Dict[str, Any]] = None,
+    ) -> EntityEdge:
+        """Insert or update a directed edge in the topological memory graph."""
+        now = time.time()
+        meta_json = json.dumps(metadata or {})
+        with self._op_lock, self._write_tx() as cursor:
+            cursor.execute(
+                """
+                INSERT INTO entity_edges (
+                    source_category, source_key, target_category, target_key,
+                    relation, weight, valid_from, valid_until, scope, origin, metadata_json, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(source_category, source_key, target_category, target_key, relation, scope) DO UPDATE SET
+                    weight = excluded.weight,
+                    valid_from = excluded.valid_from,
+                    valid_until = excluded.valid_until,
+                    origin = excluded.origin,
+                    metadata_json = excluded.metadata_json
+                """,
+                (
+                    source_category, source_key, target_category, target_key,
+                    relation, weight, valid_from, valid_until, scope, origin, meta_json, now
+                ),
+            )
+            return EntityEdge(
+                source_category=source_category,
+                source_key=source_key,
+                target_category=target_category,
+                target_key=target_key,
+                relation=relation,
+                weight=weight,
+                valid_from=valid_from,
+                valid_until=valid_until,
+                scope=scope,
+                origin=origin,
+                metadata=metadata or {},
+                created_at=now,
+            )
+
+    def get_edges(
+        self,
+        category: Optional[str] = None,
+        key: Optional[str] = None,
+        direction: str = "both",
+        relation: Optional[str] = None,
+        scope: str = "default",
+        active_only: bool = True,
+        as_of: Optional[float] = None,
+    ) -> List[EntityEdge]:
+        """Fetch topological edges matching the given criteria."""
+        as_of_time = time.time() if as_of is None else as_of
+        where_clauses = ["scope = ?"]
+        params: List[Any] = [scope]
+
+        if relation:
+            where_clauses.append("relation = ?")
+            params.append(relation)
+
+        if active_only:
+            where_clauses.append("(valid_until IS NULL OR valid_until > ?)")
+            params.append(as_of_time)
+            where_clauses.append("(valid_from IS NULL OR valid_from <= ?)")
+            params.append(as_of_time)
+
+        if key is not None:
+            if direction == "out":
+                where_clauses.append("source_key = ?")
+                params.append(key)
+                if category:
+                    where_clauses.append("source_category = ?")
+                    params.append(category)
+            elif direction == "in":
+                where_clauses.append("target_key = ?")
+                params.append(key)
+                if category:
+                    where_clauses.append("target_category = ?")
+                    params.append(category)
+            else:  # both
+                if category:
+                    where_clauses.append(
+                        "((source_key = ? AND source_category = ?) OR (target_key = ? AND target_category = ?))"
+                    )
+                    params.extend([key, category, key, category])
+                else:
+                    where_clauses.append("(source_key = ? OR target_key = ?)")
+                    params.extend([key, key])
+
+        query = (
+            f"SELECT source_category, source_key, target_category, target_key, relation, "
+            f"weight, valid_from, valid_until, scope, origin, metadata_json, created_at "
+            f"FROM entity_edges WHERE {' AND '.join(where_clauses)}"
+        )
+        with self._op_lock:
+            rows = self._conn.execute(query, tuple(params)).fetchall()
+            edges: List[EntityEdge] = []
+            for r in rows:
+                meta = json.loads(r[10]) if r[10] else {}
+                edges.append(
+                    EntityEdge(
+                        source_category=r[0],
+                        source_key=r[1],
+                        target_category=r[2],
+                        target_key=r[3],
+                        relation=r[4],
+                        weight=r[5],
+                        valid_from=r[6],
+                        valid_until=r[7],
+                        scope=r[8],
+                        origin=r[9],
+                        metadata=meta,
+                        created_at=r[11],
+                    )
+                )
+            return edges
+
+    def get_graph_adjacency(
+        self,
+        scope: str = "default",
+        active_only: bool = True,
+        as_of: Optional[float] = None,
+    ) -> Dict[str, Dict[str, float]]:
+        """Construct adjacency graph dictionary {src_node: {dst_node: weight}} for graph algorithms."""
+        edges = self.get_edges(scope=scope, active_only=active_only, as_of=as_of)
+        adj: Dict[str, Dict[str, float]] = {}
+        for edge in edges:
+            src = f"{edge.source_category}:{edge.source_key}"
+            tgt = f"{edge.target_category}:{edge.target_key}"
+            adj.setdefault(src, {})[tgt] = edge.weight
+            if edge.relation not in ("supersedes", "derives_from"):
+                adj.setdefault(tgt, {})[src] = edge.weight
+            else:
+                adj.setdefault(tgt, {})[src] = edge.weight * 0.5
+        return adj
+
+    def mark_superseded(
+        self,
+        category: str,
+        key: str,
+        superseded_by_category: str,
+        superseded_by_key: str,
+        invalid_at: Optional[float] = None,
+        scope: str = "default",
+        author_id: Optional[str] = None,
+    ) -> None:
+        """Mark an existing entity as superseded by another entity without modifying other fields."""
+        now = time.time() if invalid_at is None else invalid_at
+        with self._op_lock, self._write_tx() as cursor:
+            row = self._fetch_row(cursor, category, key, scope)
+            if row is None:
+                return
+            superseded_by_ref = f"{superseded_by_category}:{superseded_by_key}"
+            cursor.execute(
+                """
+                UPDATE entities
+                SET superseded_by = ?, valid_until = COALESCE(valid_until, ?), updated_at = ?
+                WHERE category = ? AND key = ? AND scope = ?
+                """,
+                (superseded_by_ref, now, now, category, key, scope),
+            )
+            val_hash = row["content"] if "content" in row.keys() else ""
+            self._record_audit_event(
+                cursor=cursor,
+                action="supersession",
+                category=category,
+                key=key,
+                scope=scope,
+                author_id=author_id,
+                value_sha256=hashlib.sha256(val_hash.encode("utf-8")).hexdigest() if val_hash else "",
+                metadata={"superseded_by": superseded_by_ref, "invalid_at": now},
+            )
+
+    def search_topological(
+        self,
+        query: str,
+        category: Optional[str] = None,
+        limit: int = 10,
+        scope: str = "default",
+        alpha: float = 0.85,
+        match: str = "any",
+        active_only: bool = True,
+        as_of: Optional[float] = None,
+    ) -> List[SearchResult]:
+        """Perform hybrid neurosymbolic search combining lexical FTS5 match with Personalized PageRank."""
+        from ._graph_search import personalized_pagerank
+
+        lexical_results = self.search(
+            query=query,
+            category=category,
+            limit=max(limit, 10),
+            scope=scope,
+            match=match,
+            active_only=active_only,
+            as_of_valid_time=as_of,
+        )
+
+        adj = self.get_graph_adjacency(scope=scope, active_only=active_only, as_of=as_of)
+        if not adj or not lexical_results:
+            return lexical_results[:limit]
+
+        seed_weights: Dict[str, float] = {}
+        for res in lexical_results:
+            node_id = f"{res.entity.category}:{res.entity.key}"
+            seed_weights[node_id] = 1.0 / (1.0 + max(0.0, -res.rank_score if res.rank_score < 0 else res.rank_score))
+
+        ppr_scores = personalized_pagerank(adj, seed_weights, alpha=alpha)
+
+        seen_nodes: Set[str] = set()
+        merged_results: List[SearchResult] = []
+
+        for res in lexical_results:
+            node_id = f"{res.entity.category}:{res.entity.key}"
+            seen_nodes.add(node_id)
+            ppr = ppr_scores.get(node_id, 0.0)
+            res.rank_score = res.rank_score - (ppr * 10.0)
+            merged_results.append(res)
+
+        for node_id, ppr in ppr_scores.items():
+            if node_id in seen_nodes or ppr < 0.02:
+                continue
+            cat, k = node_id.split(":", 1)
+            assoc_entity = self.get(cat, k, scope=scope)
+            if assoc_entity is not None and not assoc_entity.archived:
+                merged_results.append(
+                    SearchResult(
+                        entity=assoc_entity,
+                        rank_score=-ppr,
+                        snippet=f"[Topological associate via graph walk: activation {ppr:.3f}]",
+                    )
+                )
+
+        merged_results.sort(key=lambda r: r.rank_score)
+        return merged_results[:limit]
 
     def close(self) -> None:
         with self._op_lock:
